@@ -1,0 +1,12 @@
+# Dependencias base del worker y CLI
+PyMySQL>=1.1.0,<2.0
+python-dotenv>=1.0.0,<2.0
+
+# GUI moderna tecnológica (Dark mode nativo)
+customtkinter>=5.2.2,<6.0
+Pillow>=10.0.0
+
+# Empaquetado .exe y Servicio de Windows (opcional en Linux)
+pywin32>=306; sys_platform == "win32"
+psutil>=5.9.0
+pyinstaller>=6.0.0

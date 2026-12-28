@@ -1,0 +1,16 @@
+[Unit]
+Description=ADN Replication Sync Worker (MariaDB 10.3)
+After=network.target mariadb.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/adn-replication
+ExecStart=/opt/adn-replication/.venv/bin/python /opt/adn-replication/adn_sync.py --worker
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

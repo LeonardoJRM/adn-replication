@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Configuración sensible y logs
+.env
+logs/
+*.log
+
+# Builds / PyInstaller
+build/
+dist/
+*.spec.bak
+
+# Output temporal generado y caché SQLite local
+sql/generated/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tmp
+*.bak

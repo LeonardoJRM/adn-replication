@@ -1,0 +1,483 @@
+"""
+Motor de sincronización de documentos / CXC (`adn_doccli`) desde sucursales
+(`ADNxxx`) hacia el maestro (`ADN`).
+
+Soporta por cada regla:
+  1. Múltiples tipos de documento por sucursal.
+  2. Mapeo `TIPODOC_ORIGEN -> TIPODOC_DESTINO` (ej. `ADN001: NEN -> ADN: NEND`).
+  3. Modo de numeración `DCL_NUMERO`:
+       - `COPIA_ORIGEN`: conserva el mismo número de origen.
+       - `CORRELATIVO_MASTER`: calcula el siguiente correlativo en el maestro,
+         preservando prefijo/relleno con ceros, y guarda la equivalencia en
+         `adn_sync_doccli_map` para evitar duplicados en re-ejecuciones.
+  4. Fórmula SQL dinámica para `CAMPO_COMENTARIO` (ej. `DCL_DESCRIDOWN`) con
+     soporte de `@Sucursal`, columnas `DCL_*`, `VEN_NOMBRE` y `CLT_NOMBRE`.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import pymysql
+
+from worker.config import Settings
+from worker.db import connect_mariadb, quote_ident
+from worker.schema_inspector import SchemaInspector
+
+DocProgressCallback = Callable[[float, str], None]
+
+DEFAULT_COMMENT_FORMULA = (
+    "CONCAT(@Sucursal, ' ', DCL_TDT_CODIGO, ':', DCL_NUMERO, ' ', "
+    "DCL_VEN_CODIGO, '-', COALESCE(VEN_NOMBRE, ''), ' ', "
+    "DCL_CLT_CODIGO, '-', COALESCE(CLT_NOMBRE, ''))"
+)
+
+
+@dataclass
+class DocCliRule:
+    regla_id: int
+    suc_codigo: str
+    schema_origen: str
+    tipodoc_origen: str
+    tipodoc_destino: str
+    modo_numero: str  # 'COPIA_ORIGEN' | 'CORRELATIVO_MASTER'
+    campo_comentario: str
+    formula_comentario: str
+    activa: bool
+    ultimo_sync_at: str = ""
+
+
+def increment_correlativo(last_numero: Optional[str]) -> str:
+    """
+    Calcula el siguiente correlativo preservando prefijo y relleno de ceros:
+      - None / ''       -> '00000001'
+      - '00000123'      -> '00000124'
+      - 'NEND-0042'     -> 'NEND-0043'
+      - '99'            -> '100'
+    """
+    if not last_numero or not str(last_numero).strip():
+        return "00000001"
+    text = str(last_numero).strip()
+    m = re.match(r"^(.*?)(\d+)$", text)
+    if not m:
+        return f"{text}1"
+    prefix, digits = m.group(1), m.group(2)
+    next_val = int(digits) + 1
+    return f"{prefix}{str(next_val).zfill(len(digits))}"
+
+
+def list_doccli_rules(conn: pymysql.Connection, only_active: bool = False) -> List[DocCliRule]:
+    sql = """
+        SELECT
+          r.REGLA_ID, r.SUC_CODIGO, s.SCHEMA_DESTINO AS SCHEMA_ORIGEN,
+          r.TIPODOC_ORIGEN, r.TIPODOC_DESTINO, r.MODO_NUMERO,
+          r.CAMPO_COMENTARIO, r.FORMULA_COMENTARIO, r.ACTIVA, r.ULTIMO_SYNC_AT
+        FROM adn_sync_doccli_reglas r
+        INNER JOIN adn_sucursales_sync s ON s.SUC_CODIGO = r.SUC_CODIGO
+    """
+    if only_active:
+        sql += " WHERE r.ACTIVA = 1"
+    sql += " ORDER BY r.SUC_CODIGO ASC, r.TIPODOC_ORIGEN ASC, r.TIPODOC_DESTINO ASC"
+
+    with conn.cursor() as cur:
+        cur.execute(sql)
+        rows = cur.fetchall()
+
+    return [
+        DocCliRule(
+            regla_id=int(r["REGLA_ID"]),
+            suc_codigo=str(r["SUC_CODIGO"]),
+            schema_origen=str(r["SCHEMA_ORIGEN"]),
+            tipodoc_origen=str(r["TIPODOC_ORIGEN"]),
+            tipodoc_destino=str(r["TIPODOC_DESTINO"]),
+            modo_numero=str(r["MODO_NUMERO"]),
+            campo_comentario=str(r.get("CAMPO_COMENTARIO") or ""),
+            formula_comentario=str(r.get("FORMULA_COMENTARIO") or ""),
+            activa=bool(r["ACTIVA"]),
+            ultimo_sync_at=str(r.get("ULTIMO_SYNC_AT") or "-"),
+        )
+        for r in rows
+    ]
+
+
+def save_doccli_rule(
+    conn: pymysql.Connection,
+    suc_codigo: str,
+    tipodoc_origen: str,
+    tipodoc_destino: str,
+    modo_numero: str,
+    campo_comentario: str,
+    formula_comentario: str,
+    activa: bool = True,
+) -> None:
+    if modo_numero not in ("COPIA_ORIGEN", "CORRELATIVO_MASTER"):
+        raise ValueError("modo_numero debe ser COPIA_ORIGEN o CORRELATIVO_MASTER.")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO adn_sync_doccli_reglas
+              (SUC_CODIGO, TIPODOC_ORIGEN, TIPODOC_DESTINO, MODO_NUMERO,
+               CAMPO_COMENTARIO, FORMULA_COMENTARIO, ACTIVA)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+              MODO_NUMERO = VALUES(MODO_NUMERO),
+              CAMPO_COMENTARIO = VALUES(CAMPO_COMENTARIO),
+              FORMULA_COMENTARIO = VALUES(FORMULA_COMENTARIO),
+              ACTIVA = VALUES(ACTIVA)
+            """,
+            (
+                suc_codigo.strip().upper(),
+                tipodoc_origen.strip().upper(),
+                tipodoc_destino.strip().upper(),
+                modo_numero,
+                campo_comentario.strip() or None,
+                formula_comentario.strip() or None,
+                1 if activa else 0,
+            ),
+        )
+    conn.commit()
+
+
+def save_doccli_rules_batch(
+    conn: pymysql.Connection,
+    suc_codigo: str,
+    tipodoc_origen_raw: str,
+    tipodoc_destino_raw: str,
+    modo_numero: str,
+    campo_comentario: str,
+    formula_comentario: str,
+    activa: bool = True,
+) -> List[Tuple[str, str]]:
+    """
+    Permite guardar una o varias reglas separadas por coma:
+      - origen='NEN', destino='NEND'                  -> [('NEN', 'NEND')]
+      - origen='NEN, FAV', destino='NEND, FAVD'       -> [('NEN', 'NEND'), ('FAV', 'FAVD')]
+      - origen='NEN, FAV', destino='NEND'             -> [('NEN', 'NEND'), ('FAV', 'NEND')]
+      - origen='NEN, FAV', destino=''                 -> [('NEN', 'NEN'), ('FAV', 'FAV')]
+    """
+    orig_list = [t.strip().upper() for t in (tipodoc_origen_raw or "").split(",") if t.strip()]
+    dest_list = [t.strip().upper() for t in (tipodoc_destino_raw or "").split(",") if t.strip()]
+    if not orig_list:
+        raise ValueError("Debes indicar al menos un Tipo doc. origen.")
+
+    pairs: List[Tuple[str, str]] = []
+    if not dest_list:
+        pairs = [(o, o) for o in orig_list]
+    elif len(dest_list) == 1:
+        pairs = [(o, dest_list[0]) for o in orig_list]
+    elif len(dest_list) == len(orig_list):
+        pairs = list(zip(orig_list, dest_list))
+    else:
+        raise ValueError(
+            f"Cantidad incompatible: {len(orig_list)} tipos de origen vs {len(dest_list)} de destino. "
+            "Usa 1 destino para todos, déjalo vacío, o indica la misma cantidad separados por coma."
+        )
+
+    for orig, dest in pairs:
+        save_doccli_rule(
+            conn,
+            suc_codigo=suc_codigo,
+            tipodoc_origen=orig,
+            tipodoc_destino=dest,
+            modo_numero=modo_numero,
+            campo_comentario=campo_comentario,
+            formula_comentario=formula_comentario,
+            activa=activa,
+        )
+    return pairs
+
+
+def toggle_doccli_rule(conn: pymysql.Connection, regla_id: int) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE adn_sync_doccli_reglas SET ACTIVA = IF(ACTIVA = 1, 0, 1) WHERE REGLA_ID = %s",
+            (int(regla_id),),
+        )
+    conn.commit()
+
+
+def delete_doccli_rule(conn: pymysql.Connection, regla_id: int) -> None:
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM adn_sync_doccli_reglas WHERE REGLA_ID = %s", (int(regla_id),))
+    conn.commit()
+
+
+def list_tipodoc_codes(conn: pymysql.Connection, schema: str) -> List[str]:
+    """Obtiene los códigos de tipo de documento desde `adn_tipodoc` (o fallback desde `adn_doccli`)."""
+    fq_td = f"{quote_ident(schema)}.`adn_tipodoc`"
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT `TDT_CODIGO` FROM {fq_td} ORDER BY `TDT_CODIGO` ASC")
+            rows = cur.fetchall()
+            codes = [str(r["TDT_CODIGO"]).strip() for r in rows if r.get("TDT_CODIGO")]
+            if codes:
+                return codes
+    except pymysql.MySQLError:
+        pass
+
+    fq_d = f"{quote_ident(schema)}.`adn_doccli`"
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT DISTINCT `DCL_TDT_CODIGO` FROM {fq_d} ORDER BY `DCL_TDT_CODIGO` ASC"
+            )
+            return [str(r["DCL_TDT_CODIGO"]).strip() for r in cur.fetchall() if r.get("DCL_TDT_CODIGO")]
+    except pymysql.MySQLError:
+        return []
+
+
+def _evaluate_formula_for_doc(
+    conn: pymysql.Connection,
+    branch_schema: str,
+    suc_codigo: str,
+    tipodoc_origen: str,
+    numero_origen: str,
+    formula: str,
+) -> Optional[str]:
+    """
+    Evalúa la fórmula SQL en MariaDB usando `@Sucursal` y JOINs a
+    `adn_vendedores` (`VEN_NOMBRE`) y `adn_clientes` (`CLT_NOMBRE`).
+    """
+    expr = (formula or "").strip()
+    if not expr:
+        return None
+    b_fq = quote_ident(branch_schema)
+    sql = f"""
+        SELECT ({expr}) AS comentario_calculado
+        FROM {b_fq}.`adn_doccli` d
+        LEFT JOIN {b_fq}.`adn_vendedores` v ON v.`VEN_CODIGO` = d.`DCL_VEN_CODIGO`
+        LEFT JOIN {b_fq}.`adn_clientes` c ON c.`CLT_CODIGO` = d.`DCL_CLT_CODIGO`
+        WHERE d.`DCL_TDT_CODIGO` = %s AND d.`DCL_NUMERO` = %s
+        LIMIT 1
+    """
+    with conn.cursor() as cur:
+        cur.execute("SET @Sucursal = %s", (suc_codigo,))
+        cur.execute(sql, (tipodoc_origen, numero_origen))
+        row = cur.fetchone()
+    if not row or row.get("comentario_calculado") is None:
+        return None
+    return str(row["comentario_calculado"])
+
+
+def preview_formula(
+    settings: Settings,
+    suc_codigo: str,
+    branch_schema: str,
+    tipodoc_origen: str,
+    formula: str,
+) -> Tuple[bool, str]:
+    """Prueba la fórmula SQL con un documento real de la sucursal (solo lectura)."""
+    conn = connect_mariadb(settings, schema=settings.db_source_schema, autocommit=True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT `DCL_NUMERO` FROM {quote_ident(branch_schema)}.`adn_doccli` "
+                f"WHERE `DCL_TDT_CODIGO` = %s ORDER BY `DCL_NUMERO` DESC LIMIT 1",
+                (tipodoc_origen,),
+            )
+            sample = cur.fetchone()
+        if not sample:
+            return False, f"No hay documentos '{tipodoc_origen}' en '{branch_schema}' para probar la fórmula."
+        num = str(sample["DCL_NUMERO"])
+        val = _evaluate_formula_for_doc(conn, branch_schema, suc_codigo, tipodoc_origen, num, formula)
+        return True, f"Muestra ({tipodoc_origen}:{num}):\n{val}"
+    except Exception as exc:
+        return False, f"Error evaluando fórmula SQL:\n{exc}"
+    finally:
+        conn.close()
+
+
+def _get_last_master_numero(
+    conn: pymysql.Connection, master_schema: str, tipodoc_dest: str
+) -> Optional[str]:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT `DCL_NUMERO` FROM {quote_ident(master_schema)}.`adn_doccli` "
+            f"WHERE `DCL_TDT_CODIGO` = %s "
+            f"ORDER BY LENGTH(`DCL_NUMERO`) DESC, `DCL_NUMERO` DESC LIMIT 1",
+            (tipodoc_dest,),
+        )
+        row = cur.fetchone()
+    return str(row["DCL_NUMERO"]) if row and row.get("DCL_NUMERO") is not None else None
+
+
+def sync_doccli_rules(
+    settings: Settings,
+    rule_ids: Optional[Sequence[int]] = None,
+    dry_run: bool = False,
+    progress_callback: Optional[DocProgressCallback] = None,
+) -> Dict[str, Any]:
+    """
+    Sincroniza `adn_doccli` desde las sucursales hacia el maestro según las reglas activas.
+    Evita duplicados usando `adn_sync_doccli_map`.
+    """
+    conn = connect_mariadb(settings, schema=settings.db_source_schema, autocommit=False)
+    inspector = SchemaInspector()
+    master = settings.db_source_schema
+    summary: Dict[str, Any] = {
+        "rules": 0,
+        "pending": 0,
+        "synced": 0,
+        "errors": 0,
+        "details": [],
+    }
+    try:
+        rules = list_doccli_rules(conn, only_active=True)
+        if rule_ids:
+            wanted = {int(i) for i in rule_ids}
+            rules = [r for r in rules if r.regla_id in wanted]
+
+        summary["rules"] = len(rules)
+        if not rules:
+            if progress_callback:
+                progress_callback(1.0, "No hay reglas activas de Documentos / CXC.")
+            return summary
+
+        for r_idx, rule in enumerate(rules, start=1):
+            base_pct = (r_idx - 1) / len(rules)
+            if progress_callback:
+                progress_callback(
+                    base_pct,
+                    f"Analizando {rule.suc_codigo}: {rule.tipodoc_origen} → {rule.tipodoc_destino}...",
+                )
+
+            # Columnas comunes entre sucursal y maestro (sin AUTO_INCREMENT)
+            src_cols = inspector.get_columns(conn, rule.schema_origen, "adn_doccli")
+            dst_cols = inspector.get_columns(conn, master, "adn_doccli")
+            dst_names = {c.name.lower() for c in dst_cols}
+            common_cols = [
+                c.name
+                for c in src_cols
+                if c.name.lower() in dst_names and not c.is_auto_increment
+            ]
+            if not common_cols:
+                summary["errors"] += 1
+                summary["details"].append(
+                    f"{rule.suc_codigo} {rule.tipodoc_origen}->{rule.tipodoc_destino}: sin columnas comunes en adn_doccli"
+                )
+                continue
+
+            # Buscar documentos de ese tipo aún no sincronizados en adn_sync_doccli_map
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT d.*
+                    FROM {quote_ident(rule.schema_origen)}.`adn_doccli` d
+                    WHERE d.`DCL_TDT_CODIGO` = %s
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM `adn_sync_doccli_map` m
+                        WHERE m.`SUC_CODIGO` = %s
+                          AND m.`TIPODOC_ORIGEN` = d.`DCL_TDT_CODIGO`
+                          AND m.`NUMERO_ORIGEN` = d.`DCL_NUMERO`
+                          AND m.`TIPODOC_DESTINO` = %s
+                      )
+                    ORDER BY d.`DCL_NUMERO` ASC
+                    """,
+                    (rule.tipodoc_origen, rule.suc_codigo, rule.tipodoc_destino),
+                )
+                pending_docs = cur.fetchall()
+
+            summary["pending"] += len(pending_docs)
+            if dry_run or not pending_docs:
+                summary["details"].append(
+                    f"{rule.suc_codigo} {rule.tipodoc_origen}→{rule.tipodoc_destino} ({rule.modo_numero}): {len(pending_docs)} pendientes"
+                )
+                continue
+
+            last_master_num = (
+                _get_last_master_numero(conn, master, rule.tipodoc_destino)
+                if rule.modo_numero == "CORRELATIVO_MASTER"
+                else None
+            )
+
+            col_sql = ", ".join(quote_ident(c) for c in common_cols)
+            placeholders = ", ".join(["%s"] * len(common_cols))
+            insert_sql = (
+                f"INSERT IGNORE INTO {quote_ident(master)}.`adn_doccli` ({col_sql}) "
+                f"VALUES ({placeholders})"
+            )
+
+            synced_rule = 0
+            for d_idx, doc in enumerate(pending_docs, start=1):
+                doc_ci = {k.lower(): v for k, v in doc.items()}
+                orig_num = str(doc_ci.get("dcl_numero") or "")
+
+                if rule.modo_numero == "CORRELATIVO_MASTER":
+                    dest_num = increment_correlativo(last_master_num)
+                    last_master_num = dest_num
+                else:
+                    dest_num = orig_num
+
+                # Calcular comentario si se configuró campo + fórmula
+                comment_val: Optional[str] = None
+                if rule.campo_comentario and rule.formula_comentario:
+                    comment_val = _evaluate_formula_for_doc(
+                        conn,
+                        rule.schema_origen,
+                        rule.suc_codigo,
+                        rule.tipodoc_origen,
+                        orig_num,
+                        rule.formula_comentario,
+                    )
+
+                vals: List[Any] = []
+                for c in common_cols:
+                    cl = c.lower()
+                    if cl == "dcl_tdt_codigo":
+                        vals.append(rule.tipodoc_destino)
+                    elif cl == "dcl_numero":
+                        vals.append(dest_num)
+                    elif rule.campo_comentario and cl == rule.campo_comentario.lower() and comment_val is not None:
+                        vals.append(comment_val)
+                    else:
+                        vals.append(doc_ci.get(cl))
+
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(insert_sql, vals)
+                        cur.execute(
+                            """
+                            INSERT IGNORE INTO `adn_sync_doccli_map`
+                              (SUC_CODIGO, TIPODOC_ORIGEN, NUMERO_ORIGEN, TIPODOC_DESTINO, NUMERO_DESTINO)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (rule.suc_codigo, rule.tipodoc_origen, orig_num, rule.tipodoc_destino, dest_num),
+                        )
+                    conn.commit()
+                    synced_rule += 1
+                    summary["synced"] += 1
+                except Exception as exc:
+                    conn.rollback()
+                    summary["errors"] += 1
+                    summary["details"].append(
+                        f"Error {rule.suc_codigo} {rule.tipodoc_origen}:{orig_num} → {exc}"
+                    )
+
+                if progress_callback and (d_idx % 5 == 0 or d_idx == len(pending_docs)):
+                    pct = base_pct + (d_idx / len(pending_docs)) / len(rules)
+                    progress_callback(
+                        pct,
+                        f"{rule.suc_codigo} {rule.tipodoc_origen}→{rule.tipodoc_destino}: "
+                        f"{d_idx}/{len(pending_docs)} (último={dest_num})",
+                    )
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE adn_sync_doccli_reglas SET ULTIMO_SYNC_AT = NOW() WHERE REGLA_ID = %s",
+                    (rule.regla_id,),
+                )
+            conn.commit()
+            summary["details"].append(
+                f"{rule.suc_codigo} {rule.tipodoc_origen}→{rule.tipodoc_destino}: {synced_rule}/{len(pending_docs)} sincronizados"
+            )
+
+        if progress_callback:
+            progress_callback(
+                1.0,
+                f"Finalizado: {summary['synced']} sincronizados | {summary['pending']} pendientes | {summary['errors']} errores",
+            )
+        return summary
+    finally:
+        conn.close()
