@@ -51,13 +51,13 @@ class DocCliRule:
 def increment_correlativo(last_numero: Optional[str]) -> str:
     """
     Calcula el siguiente correlativo preservando prefijo y relleno de ceros:
-      - None / ''       -> '00000001'
-      - '00000123'      -> '00000124'
+      - None / ''       -> '0000000001'
+      - '0000000123'    -> '0000000124'
       - 'NEND-0042'     -> 'NEND-0043'
       - '99'            -> '100'
     """
     if not last_numero or not str(last_numero).strip():
-        return "00000001"
+        return "0000000001"
     text = str(last_numero).strip()
     m = re.match(r"^(.*?)(\d+)$", text)
     if not m:

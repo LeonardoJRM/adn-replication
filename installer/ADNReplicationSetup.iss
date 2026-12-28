@@ -3,7 +3,7 @@
 ; ============================================================================
 
 #define MyAppName "ADN Replication Control Center"
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.0.4"
 #define MyAppPublisher "ADN Sistemas"
 #define MyAppExeName "ADNReplication.exe"
 #define MyServiceName "ADNReplicationService"

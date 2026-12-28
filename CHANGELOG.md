@@ -4,6 +4,11 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.4] - 2026-12-28
+
+### Cambiado
+- **Máscara inicial de `DCL_NUMERO` en `CORRELATIVO_MASTER`:** cuando no existe un documento previo en el Master para un tipo de documento, el correlativo ahora inicia en **`0000000001`** (10 dígitos) en lugar de `00000001` (8 dígitos).
+
 ## [1.0.3] - 2026-12-28
 
 ### Agregado
