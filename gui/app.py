@@ -696,7 +696,9 @@ class ADNReplicationApp(ctk.CTk):
         ctk.CTkFrame(tbl_card, height=3, fg_color=ACCENT, corner_radius=2).pack(fill="x", padx=14, pady=(0, 8))
 
         cols = ("tabla", "tier", "activo", "intervalo", "del_pol", "baseline", "filas", "checksum")
-        self._auto_tree = ttk.Treeview(tbl_card, columns=cols, show="headings", style="Tech.Treeview", height=13)
+        self._auto_tree = ttk.Treeview(
+            tbl_card, columns=cols, show="headings", style="Tech.Treeview", height=13, selectmode="extended"
+        )
         for c, (t, w) in {
             "tabla": ("Tabla Maestra", 155),
             "tier": ("Nivel", 75),
@@ -709,6 +711,9 @@ class ADNReplicationApp(ctk.CTk):
         }.items():
             self._auto_tree.heading(c, text=t)
             self._auto_tree.column(c, width=w, anchor="w")
+        self._auto_tree.bind("<<TreeviewSelect>>", self._update_auto_sel_label)
+        self._auto_tree.bind("<Control-a>", self._select_all_auto_tables)
+        self._auto_tree.bind("<Control-A>", self._select_all_auto_tables)
         self._auto_tree.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
         ctrl_card = ctk.CTkFrame(
@@ -756,13 +761,34 @@ class ADNReplicationApp(ctk.CTk):
         ctk.CTkButton(
             del_bar, text="Aplicar regla DELETE", fg_color="#7C3AED", hover_color="#6D28D9",
             height=30, corner_radius=8, command=self._apply_table_delete_policy
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 12))
+        self._auto_sel_lbl = ctk.CTkLabel(
+            del_bar, text="0 seleccionada(s) · Ctrl/Shift+Clic o Ctrl+A",
+            font=ctk.CTkFont(size=11), text_color=TEXT_MUTED,
+        )
+        self._auto_sel_lbl.pack(side="right")
+
+    def _select_all_auto_tables(self, _evt: Any = None) -> str:
+        all_items = self._auto_tree.get_children()
+        self._auto_tree.selection_set(all_items)
+        self._update_auto_sel_label()
+        return "break"
+
+    def _update_auto_sel_label(self, _evt: Any = None) -> None:
+        if hasattr(self, "_auto_sel_lbl"):
+            n = len(self._auto_tree.selection())
+            self._auto_sel_lbl.configure(
+                text=f"{n} tabla(s) seleccionada(s) · Ctrl/Shift+Clic o Ctrl+A",
+                text_color=ACCENT if n > 0 else TEXT_MUTED,
+            )
 
     def _refresh_autonomy(self) -> None:
+        prev_selected = set(self._selected_auto_tables()) if hasattr(self, "_auto_tree") else set()
         for i in self._auto_tree.get_children():
             self._auto_tree.delete(i)
+        to_reselect = []
         for st in self.snapshot_store.get_all_table_states():
-            self._auto_tree.insert(
+            iid = self._auto_tree.insert(
                 "", "end",
                 values=(
                     st.table_name,
@@ -775,72 +801,92 @@ class ADNReplicationApp(ctk.CTk):
                     st.last_checksum or "-",
                 ),
             )
+            if st.table_name in prev_selected:
+                to_reselect.append(iid)
+        if to_reselect:
+            self._auto_tree.selection_set(to_reselect)
+        self._update_auto_sel_label()
+
+    def _selected_auto_tables(self) -> List[str]:
+        sel = self._auto_tree.selection()
+        return [str(self._auto_tree.item(iid)["values"][0]) for iid in sel]
+
+    def _selected_auto_table(self) -> Optional[str]:
+        tables = self._selected_auto_tables()
+        return tables[0] if tables else None
 
     def _apply_table_delete_policy(self) -> None:
-        tbl = self._selected_auto_table()
-        if not tbl:
-            messagebox.showinfo("Regla DELETE", "Selecciona primero una tabla en la lista.")
+        tables = self._selected_auto_tables()
+        if not tables:
+            messagebox.showinfo("Regla DELETE", "Selecciona una o más tablas en la lista (Ctrl/Shift+Clic o Ctrl+A).")
             return
         policy = self._auto_del_policy.get().strip().upper()
         if policy == "ALLOW_DELETE":
+            preview = ", ".join(tables[:6]) + ("..." if len(tables) > 6 else "")
             ok = messagebox.askyesno(
                 "Confirmar ALLOW_DELETE",
-                f"Al activar ALLOW_DELETE en '{tbl}', cuando se elimine un registro en el maestro ADN, "
-                f"el worker ejecutará DELETE físico en las sucursales.\n\n"
-                f"Recuerda otorgar permiso DELETE en MariaDB para esa tabla si el usuario aún no lo tiene.\n\n"
-                f"¿Deseas activar ALLOW_DELETE para '{tbl}'?",
+                f"Al activar ALLOW_DELETE en {len(tables)} tabla(s) ({preview}), cuando se elimine un registro "
+                f"en el maestro ADN, el worker ejecutará DELETE físico en las sucursales.\n\n"
+                f"Recuerda otorgar permiso DELETE en MariaDB para esas tablas si el usuario aún no lo tiene.\n\n"
+                f"¿Deseas activar ALLOW_DELETE?",
             )
             if not ok:
                 return
-        self.snapshot_store.set_table_delete_policy(tbl, policy)
+        for tbl in tables:
+            self.snapshot_store.set_table_delete_policy(tbl, policy)
         self._refresh_autonomy()
-
-    def _selected_auto_table(self) -> Optional[str]:
-        sel = self._auto_tree.selection()
-        if not sel:
-            return None
-        return str(self._auto_tree.item(sel[0])["values"][0])
+        self._set_progress(1.0, f"Política DELETE '{policy}' aplicada a {len(tables)} tabla(s).", SUCCESS)
 
     def _apply_preset_interval(self, seconds: int) -> None:
-        tbl = self._selected_auto_table()
-        if not tbl:
-            messagebox.showinfo("Tiempo de sincronización", "Selecciona primero una tabla en la lista.")
+        tables = self._selected_auto_tables()
+        if not tables:
+            messagebox.showinfo("Tiempo de sincronización", "Selecciona una o más tablas en la lista.")
             return
-        self.snapshot_store.set_table_interval(tbl, seconds)
+        for tbl in tables:
+            self.snapshot_store.set_table_interval(tbl, seconds)
         self._refresh_autonomy()
+        self._set_progress(1.0, f"Intervalo {format_duration_short(seconds)} aplicado a {len(tables)} tabla(s).", SUCCESS)
 
     def _apply_table_interval(self) -> None:
-        tbl = self._selected_auto_table()
-        if not tbl:
+        tables = self._selected_auto_tables()
+        if not tables:
+            messagebox.showinfo("Tiempo de sincronización", "Selecciona una o más tablas en la lista.")
             return
         try:
             sec = parse_duration_seconds(self._auto_interval.get().strip())
         except ValueError as exc:
             messagebox.showwarning("Intervalo", str(exc))
             return
-        self.snapshot_store.set_table_interval(tbl, sec)
+        for tbl in tables:
+            self.snapshot_store.set_table_interval(tbl, sec)
         self._refresh_autonomy()
+        self._set_progress(1.0, f"Intervalo {format_duration_short(sec)} aplicado a {len(tables)} tabla(s).", SUCCESS)
 
     def _toggle_table_enabled(self) -> None:
-        tbl = self._selected_auto_table()
-        if not tbl:
+        tables = self._selected_auto_tables()
+        if not tables:
             return
-        st = self.snapshot_store.get_table_state(tbl)
-        if st is None:
-            return
-        self.snapshot_store.set_table_enabled(tbl, not st.enabled)
+        for tbl in tables:
+            st = self.snapshot_store.get_table_state(tbl)
+            if st is not None:
+                self.snapshot_store.set_table_enabled(tbl, not st.enabled)
         self._refresh_autonomy()
+        self._set_progress(1.0, f"Estado alternado en {len(tables)} tabla(s).", SUCCESS)
 
     def _reset_selected_baseline(self) -> None:
-        tbl = self._selected_auto_table()
-        if not tbl:
+        tables = self._selected_auto_tables()
+        if not tables:
             return
+        preview = ", ".join(tables[:6]) + ("..." if len(tables) > 6 else "")
         if messagebox.askyesno(
             "Recalcular Baseline",
-            f"¿Reiniciar el baseline silencioso en SQLite para {tbl}? No borrará registros en sucursales.",
+            f"¿Reiniciar el baseline silencioso en SQLite para {len(tables)} tabla(s) ({preview})? "
+            f"No borrará registros en sucursales.",
         ):
-            self.snapshot_store.reset_baseline(tbl)
+            for tbl in tables:
+                self.snapshot_store.reset_baseline(tbl)
             self._refresh_autonomy()
+            self._set_progress(1.0, f"Baseline reiniciado en {len(tables)} tabla(s).", WARNING)
 
     # ------------------------------------------------------------------
     # Branches

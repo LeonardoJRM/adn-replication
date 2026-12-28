@@ -4,6 +4,12 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.5] - 2026-12-28
+
+### Agregado
+- **Edición masiva (selección múltiple) en `Evaluación Autónoma` (`Cadencia y Tablas`):** ahora puedes seleccionar varias tablas con `Ctrl+Clic`, `Shift+Clic` o `Ctrl+A` y modificar en bloque su **intervalo de sincronización** (campo o presets `5s`, `30s`, `1m`, `5m`, `15m`), estado **Activar / Pausar**, **Baseline** y **Política DELETE** (`QUARANTINE` / `ALLOW_DELETE` / `IGNORE`).
+- Contador visual de tablas seleccionadas y preservación automática de la selección tras aplicar cambios.
+
 ## [1.0.4] - 2026-12-28
 
 ### Cambiado
