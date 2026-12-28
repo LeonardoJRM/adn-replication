@@ -203,6 +203,30 @@ def delete_doccli_rule(conn: pymysql.Connection, regla_id: int) -> None:
     conn.commit()
 
 
+def list_tipodoc_entries(conn: pymysql.Connection, schema: str) -> List[Tuple[str, str]]:
+    """
+    Obtiene `(codigo, descripcion)` desde `adn_tipodoc` (o solo código desde `adn_doccli`).
+    """
+    fq_td = f"{quote_ident(schema)}.`adn_tipodoc`"
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT `TDT_CODIGO`, `TDT_DESCRIPCION` FROM {fq_td} ORDER BY `TDT_CODIGO` ASC"
+            )
+            rows = cur.fetchall()
+            out = [
+                (str(r["TDT_CODIGO"]).strip(), str(r.get("TDT_DESCRIPCION") or "").strip())
+                for r in rows
+                if r.get("TDT_CODIGO")
+            ]
+            if out:
+                return out
+    except pymysql.MySQLError:
+        pass
+
+    return [(code, "") for code in list_tipodoc_codes(conn, schema)]
+
+
 def list_tipodoc_codes(conn: pymysql.Connection, schema: str) -> List[str]:
     """Obtiene los códigos de tipo de documento desde `adn_tipodoc` (o fallback desde `adn_doccli`)."""
     fq_td = f"{quote_ident(schema)}.`adn_tipodoc`"

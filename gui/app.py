@@ -33,6 +33,7 @@ from worker.doccli_sync import (
     delete_doccli_rule,
     list_doccli_rules,
     list_tipodoc_codes,
+    list_tipodoc_entries,
     preview_formula,
     save_doccli_rules_batch,
     sync_doccli_rules,
@@ -1422,21 +1423,33 @@ class ADNReplicationApp(ctk.CTk):
         to_wrap = ctk.CTkFrame(grid, fg_color="transparent")
         to_wrap.grid(row=0, column=1, sticky="ew", padx=6, pady=4)
         ctk.CTkLabel(to_wrap, text="Tipo doc. origen (o coma: NEN,FAV)", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_MUTED).pack(anchor="w", pady=(0, 2))
+        to_row = ctk.CTkFrame(to_wrap, fg_color="transparent")
+        to_row.pack(fill="x")
         self._doc_tipo_orig = ctk.CTkComboBox(
-            to_wrap, values=["NEN"], fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=32
+            to_row, values=["NEN"], fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=32
         )
         self._doc_tipo_orig.set("NEN")
-        self._doc_tipo_orig.pack(fill="x")
+        self._doc_tipo_orig.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            to_row, text="☑", width=34, height=32, fg_color="#7C3AED", hover_color="#6D28D9",
+            command=lambda: self._open_tipodoc_picker_dialog("orig"),
+        ).pack(side="left", padx=(4, 0))
 
         # Tipo destino en master
         td_wrap = ctk.CTkFrame(grid, fg_color="transparent")
         td_wrap.grid(row=0, column=2, sticky="ew", padx=6, pady=4)
         ctk.CTkLabel(td_wrap, text="Tipo destino (1 o coma: NEND,FAVD)", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_MUTED).pack(anchor="w", pady=(0, 2))
+        td_row = ctk.CTkFrame(td_wrap, fg_color="transparent")
+        td_row.pack(fill="x")
         self._doc_tipo_dest = ctk.CTkComboBox(
-            td_wrap, values=["NEND"], fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=32
+            td_row, values=["NEND"], fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=32
         )
         self._doc_tipo_dest.set("NEND")
-        self._doc_tipo_dest.pack(fill="x")
+        self._doc_tipo_dest.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            td_row, text="☑", width=34, height=32, fg_color="#7C3AED", hover_color="#6D28D9",
+            command=lambda: self._open_tipodoc_picker_dialog("dest"),
+        ).pack(side="left", padx=(4, 0))
 
         # Modo numeración
         m_wrap = ctk.CTkFrame(grid, fg_color="transparent")
@@ -1545,6 +1558,132 @@ class ADNReplicationApp(ctk.CTk):
                 text=f"Tip: ejecuta 'Crear / Verificar Tablas' primero si faltan tablas de control. Detalle: {exc}",
                 text_color=WARNING,
             )
+
+    def _open_tipodoc_picker_dialog(self, target: str) -> None:
+        """
+        Abre un modal con checkboxes para elegir tipos de documento (origen o destino)
+        mostrando código + descripción desde `adn_tipodoc`.
+        """
+        is_orig = target == "orig"
+        suc = self._doc_suc.get().strip()
+        schema = (
+            self._doc_branch_schemas.get(suc, suc.lower())
+            if is_orig
+            else self.settings.db_source_schema
+        )
+        combo = self._doc_tipo_orig if is_orig else self._doc_tipo_dest
+        title = (
+            f"Seleccionar Tipos de Documento — Origen ({suc} · {schema})"
+            if is_orig
+            else f"Seleccionar Tipos de Documento — Master ({schema})"
+        )
+
+        current_codes = {
+            t.strip().upper()
+            for t in (combo.get() or "").split(",")
+            if t.strip()
+        }
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(title)
+        dlg.geometry("560x520")
+        dlg.minsize(440, 380)
+        dlg.configure(fg_color=BG_DARK)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg, text=title,
+            font=ctk.CTkFont(size=15, weight="bold"), text_color=TEXT_LIGHT
+        ).pack(anchor="w", padx=16, pady=(14, 6))
+
+        filt = ctk.CTkFrame(dlg, fg_color="transparent")
+        filt.pack(fill="x", padx=16, pady=(0, 8))
+        search_e = ctk.CTkEntry(
+            filt, placeholder_text="Buscar por código o descripción...",
+            fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=30,
+        )
+        search_e.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        scroll = ctk.CTkScrollableFrame(dlg, fg_color=BG_PANEL, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        scroll.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+        entries: List[Tuple[str, str]] = []
+        vars_map: Dict[str, tk.BooleanVar] = {}
+
+        def _render() -> None:
+            for w in scroll.winfo_children():
+                w.destroy()
+            q = search_e.get().strip().lower()
+            shown = 0
+            for code, desc in entries:
+                if q and q not in code.lower() and q not in desc.lower():
+                    continue
+                v = vars_map.setdefault(code, tk.BooleanVar(value=(code.upper() in current_codes)))
+                label = f"{code}  —  {desc}" if desc else code
+                ctk.CTkCheckBox(
+                    scroll, text=label, variable=v,
+                    checkbox_width=18, checkbox_height=18,
+                    font=ctk.CTkFont(family="Consolas", size=11),
+                    fg_color="#7C3AED" if is_orig else ACCENT,
+                    command=_update_btn,
+                ).pack(anchor="w", padx=10, pady=3)
+                shown += 1
+            if shown == 0:
+                ctk.CTkLabel(
+                    scroll, text="Sin coincidencias para el filtro actual.",
+                    font=ctk.CTkFont(size=11), text_color=TEXT_MUTED,
+                ).pack(anchor="w", padx=12, pady=10)
+            _update_btn()
+
+        def _set_all(val: bool) -> None:
+            q = search_e.get().strip().lower()
+            for code, desc in entries:
+                if not q or q in code.lower() or q in desc.lower():
+                    vars_map.setdefault(code, tk.BooleanVar(value=False)).set(val)
+            _update_btn()
+
+        ctk.CTkButton(filt, text="Todos", width=62, height=30, fg_color=BG_CARD, command=lambda: _set_all(True)).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(filt, text="Ninguno", width=70, height=30, fg_color=BG_CARD, command=lambda: _set_all(False)).pack(side="left")
+        search_e.bind("<KeyRelease>", lambda _e: _render())
+
+        foot = ctk.CTkFrame(dlg, fg_color="transparent")
+        foot.pack(fill="x", padx=16, pady=(0, 14))
+
+        apply_btn = ctk.CTkButton(
+            foot, text="Aplicar selección (0)", fg_color=SUCCESS, hover_color="#059669",
+            height=34, command=lambda: _apply(),
+        )
+        apply_btn.pack(side="right", padx=(8, 0))
+        ctk.CTkButton(foot, text="Cancelar", fg_color=BG_CARD, height=34, command=dlg.destroy).pack(side="right")
+
+        def _update_btn() -> None:
+            cnt = sum(1 for v in vars_map.values() if v.get())
+            apply_btn.configure(text=f"Aplicar selección ({cnt})")
+
+        def _apply() -> None:
+            selected = [code for code, _d in entries if vars_map.get(code) and vars_map[code].get()]
+            if not selected:
+                messagebox.showwarning("Selección vacía", "Marca al menos un tipo de documento.", parent=dlg)
+                return
+            combo.set(",".join(selected))
+            dlg.destroy()
+
+        ctk.CTkLabel(scroll, text="Cargando tipos de documento...", text_color=TEXT_MUTED).pack(anchor="w", padx=12, pady=10)
+
+        def _load() -> None:
+            nonlocal entries
+            try:
+                conn = connect_mariadb(self.settings, autocommit=True)
+                try:
+                    loaded = list_tipodoc_entries(conn, schema)
+                finally:
+                    conn.close()
+                entries = loaded
+                dlg.after(0, _render)
+            except Exception as exc:
+                dlg.after(0, lambda: messagebox.showerror("Tipos de documento", str(exc), parent=dlg))
+
+        threading.Thread(target=_load, daemon=True).start()
 
     def _refresh_doccli_tipodocs(self) -> None:
         suc = self._doc_suc.get().strip()
