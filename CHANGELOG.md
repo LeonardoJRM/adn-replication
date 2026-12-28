@@ -4,6 +4,12 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.2] - 2026-12-28
+
+### Agregado
+- **Modal personalizado de actualización con renderizado Markdown:** reemplaza el diálogo nativo de Windows por una ventana oscura acorde al diseño de la app que formatea correctamente títulos (`#`, `##`, `###`), **negritas**, *cursivas*, `` `código` `` en monospace, viñetas (`•`) y separadores sin truncar las notas de la Release.
+- Botón **`Ver en GitHub`** además de **`Descargar e instalar ahora`** y **`Más tarde`**.
+
 ## [1.0.1] - 2026-12-28
 
 ### Agregado

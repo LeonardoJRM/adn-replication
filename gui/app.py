@@ -5,6 +5,7 @@ Construido con CustomTkinter; se compila en un único .exe junto al worker y ser
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import tkinter as tk
@@ -2639,44 +2640,173 @@ class ADNReplicationApp(ctk.CTk):
 
         threading.Thread(target=_job, daemon=True).start()
 
+    @staticmethod
+    def _insert_markdown_inline(tb: Any, text: str) -> None:
+        """Inserta texto con formato Markdown inline (**negrita**, *cursiva*, `código`)."""
+        pattern = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)")
+        pos = 0
+        for match in pattern.finditer(text):
+            if match.start() > pos:
+                tb.insert(tk.END, text[pos : match.start()], "md_body")
+            token = match.group(0)
+            if token.startswith("**") and token.endswith("**"):
+                tb.insert(tk.END, token[2:-2], "md_bold")
+            elif token.startswith("`") and token.endswith("`"):
+                tb.insert(tk.END, f" {token[1:-1]} ", "md_code")
+            elif token.startswith("*") and token.endswith("*"):
+                tb.insert(tk.END, token[1:-1], "md_italic")
+            pos = match.end()
+        if pos < len(text):
+            tb.insert(tk.END, text[pos:], "md_body")
+
+    def _render_markdown_textbox(self, textbox: ctk.CTkTextbox, md_text: str) -> None:
+        """Renderiza Markdown básico (títulos, listas, negrita, cursiva, código) en un CTkTextbox."""
+        tb = textbox._textbox  # widget Tkinter subyacente para tags enriquecidos
+        tb.configure(state="normal")
+        tb.delete("1.0", tk.END)
+
+        tb.tag_configure("md_h1", font=("Segoe UI", 15, "bold"), foreground=ACCENT, spacing1=8, spacing3=4)
+        tb.tag_configure("md_h2", font=("Segoe UI", 13, "bold"), foreground=ACCENT, spacing1=8, spacing3=3)
+        tb.tag_configure("md_h3", font=("Segoe UI", 11, "bold"), foreground="#C084FC", spacing1=6, spacing3=2)
+        tb.tag_configure("md_body", font=("Segoe UI", 11), foreground=TEXT_LIGHT, spacing3=2)
+        tb.tag_configure("md_bold", font=("Segoe UI", 11, "bold"), foreground="#FFFFFF")
+        tb.tag_configure("md_italic", font=("Segoe UI", 11, "italic"), foreground="#CBD5E1")
+        tb.tag_configure("md_code", font=("Consolas", 10), foreground="#38BDF8", background="#1E293B")
+        tb.tag_configure("md_bullet", font=("Segoe UI", 11, "bold"), foreground=SUCCESS)
+        tb.tag_configure("md_hr", font=("Segoe UI", 6), foreground=BORDER_SUBTLE)
+
+        for raw_line in (md_text or "Sin notas de versión.").splitlines():
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            if not stripped:
+                tb.insert(tk.END, "\n")
+                continue
+            if stripped.startswith("### "):
+                tb.insert(tk.END, stripped[4:] + "\n", "md_h3")
+            elif stripped.startswith("## "):
+                tb.insert(tk.END, stripped[3:] + "\n", "md_h2")
+            elif stripped.startswith("# "):
+                tb.insert(tk.END, stripped[2:] + "\n", "md_h1")
+            elif stripped in ("---", "***"):
+                tb.insert(tk.END, "─" * 52 + "\n", "md_hr")
+            elif stripped.startswith("- ") or stripped.startswith("* "):
+                tb.insert(tk.END, "  •  ", "md_bullet")
+                self._insert_markdown_inline(tb, stripped[2:])
+                tb.insert(tk.END, "\n")
+            else:
+                self._insert_markdown_inline(tb, line)
+                tb.insert(tk.END, "\n")
+
+        tb.configure(state="disabled")
+
     def _prompt_install_update(self) -> None:
         info = self._available_update
         if not info or not info.has_update:
             self._check_updates_async(manual=True)
             return
 
-        if not info.asset_url:
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(f"Actualización disponible — v{info.latest_version}")
+        dlg.geometry("640x480")
+        dlg.minsize(520, 380)
+        dlg.configure(fg_color=BG_DARK)
+        dlg.grab_set()
+
+        card = ctk.CTkFrame(
+            dlg, fg_color=BG_PANEL, border_width=1, border_color=BORDER_SUBTLE, corner_radius=12
+        )
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+        ctk.CTkFrame(card, height=3, fg_color=SUCCESS, corner_radius=2).pack(fill="x", padx=14, pady=(0, 10))
+
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(0, 6))
+        ctk.CTkLabel(
+            hdr,
+            text=f"Nueva versión disponible: v{info.latest_version}",
+            font=ctk.CTkFont(size=19, weight="bold"),
+            text_color=TEXT_LIGHT,
+        ).pack(side="left")
+        ctk.CTkLabel(
+            hdr,
+            text=f"v{info.current_version} → v{info.latest_version}",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            fg_color=BG_CARD,
+            text_color=SUCCESS,
+            corner_radius=6,
+            padx=10,
+            pady=4,
+        ).pack(side="right")
+
+        size_mb = f" ({info.asset_size / (1024 * 1024):.1f} MB)" if info.asset_size else ""
+        meta = f"Archivo: {info.asset_name}{size_mb}" if info.asset_name else "Disponible en GitHub Releases"
+        ctk.CTkLabel(
+            card, text=meta, font=ctk.CTkFont(size=11), text_color=TEXT_MUTED
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        notes_box = ctk.CTkTextbox(
+            card,
+            fg_color="#060B16",
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=8,
+            wrap="word",
+        )
+        notes_box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        self._render_markdown_textbox(notes_box, info.release_notes)
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(0, 14))
+
+        def _open_web() -> None:
             import webbrowser
-            if messagebox.askyesno(
-                "Actualización disponible",
-                f"Hay una nueva versión disponible: v{info.latest_version} (actual v{info.current_version}).\n\n"
-                f"¿Deseas abrir la página de Releases en GitHub para descargarla?",
-            ):
-                webbrowser.open(info.release_url)
-            return
+            webbrowser.open(info.release_url)
 
-        notes_preview = (info.release_notes[:350] + "...") if len(info.release_notes) > 350 else info.release_notes
-        if not messagebox.askyesno(
-            "Actualizar ADN Replication",
-            f"Nueva versión disponible: v{info.latest_version} (actual v{info.current_version})\n"
-            f"Archivo: {info.asset_name}\n\n"
-            f"{notes_preview}\n\n"
-            f"¿Descargar e iniciar el instalador ahora?",
-        ):
-            return
+        def _start_download() -> None:
+            dlg.destroy()
+            def _dl() -> None:
+                try:
+                    path = download_update_asset(
+                        info,
+                        progress_cb=lambda pct, msg: self._set_progress(pct, msg, ACCENT),
+                    )
+                    self.after(0, lambda: launch_downloaded_installer(path))
+                except Exception as exc:
+                    self._set_progress(0.0, f"Error descargando actualización: {exc}", DANGER)
+                    self.after(0, lambda: messagebox.showerror("Actualización", str(exc)))
+            threading.Thread(target=_dl, daemon=True).start()
 
-        def _dl() -> None:
-            try:
-                path = download_update_asset(
-                    info,
-                    progress_cb=lambda pct, msg: self._set_progress(pct, msg, ACCENT),
-                )
-                self.after(0, lambda: launch_downloaded_installer(path))
-            except Exception as exc:
-                self._set_progress(0.0, f"Error descargando actualización: {exc}", DANGER)
-                self.after(0, lambda: messagebox.showerror("Actualización", str(exc)))
+        if info.asset_url:
+            ctk.CTkButton(
+                btn_row,
+                text="Descargar e instalar ahora",
+                fg_color=SUCCESS,
+                hover_color="#059669",
+                height=36,
+                corner_radius=8,
+                command=_start_download,
+            ).pack(side="right", padx=(8, 0))
 
-        threading.Thread(target=_dl, daemon=True).start()
+        ctk.CTkButton(
+            btn_row,
+            text="Ver en GitHub",
+            fg_color=BG_CARD,
+            hover_color="#293548",
+            height=36,
+            corner_radius=8,
+            command=_open_web,
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Más tarde",
+            fg_color="transparent",
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            hover_color=BG_CARD,
+            height=36,
+            corner_radius=8,
+            command=dlg.destroy,
+        ).pack(side="left")
 
     def _open_app_folder(self) -> None:
         self._open_folder(get_app_base_dir())
