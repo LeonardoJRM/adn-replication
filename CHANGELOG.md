@@ -4,6 +4,12 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.3] - 2026-12-28
+
+### Agregado
+- **Replicación automática de `adn_movcli` junto con `adn_doccli`:** en **`Documentos / CXC`**, cada documento sincronizado detecta dinámicamente sus movimientos en `adn_movcli` (por Foreign Key real en `information_schema` o convención `MCL_DCL_TDT_CODIGO`/`MCL_DCL_NUMERO`), remapea el tipo de documento y número destino (incluyendo `CORRELATIVO_MASTER`) y los inserta en la misma transacción con `INSERT IGNORE`.
+- El resumen y la barra de progreso de **`Documentos / CXC`** ahora reportan por separado la cantidad de registros `doccli` y `movcli` sincronizados.
+
 ## [1.0.2] - 2026-12-28
 
 ### Agregado

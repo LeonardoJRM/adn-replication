@@ -1781,7 +1781,8 @@ class ADNReplicationApp(ctk.CTk):
         if not dry_run:
             if not messagebox.askyesno(
                 "Confirmar sincronización CXC",
-                "Se insertarán los documentos pendientes de adn_doccli desde las sucursales activas hacia el maestro.\n\n¿Deseas continuar?",
+                "Se insertarán los documentos pendientes de adn_doccli (y sus movimientos asociados en adn_movcli si existen) "
+                "desde las sucursales activas hacia el maestro.\n\n¿Deseas continuar?",
             ):
                 return
         self._task_running = True
@@ -1799,7 +1800,8 @@ class ADNReplicationApp(ctk.CTk):
                 summary_txt = " | ".join(res["details"][:5]) if res["details"] else "Sin detalles."
                 self._set_progress(
                     1.0,
-                    f"{'Análisis' if dry_run else 'Sync CXC'}: {res['synced']} sync · {res['pending']} pend · {res['errors']} err  ({summary_txt})",
+                    f"{'Análisis' if dry_run else 'Sync CXC'}: {res['synced']} doccli · {res.get('movcli_synced', 0)} movcli · "
+                    f"{res['pending']} pend · {res['errors']} err  ({summary_txt})",
                     SUCCESS if res["errors"] == 0 else WARNING,
                 )
                 self.after(0, self._refresh_doccli_view)

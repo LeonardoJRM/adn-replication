@@ -326,6 +326,129 @@ def _get_last_master_numero(
     return str(row["DCL_NUMERO"]) if row and row.get("DCL_NUMERO") is not None else None
 
 
+def discover_movcli_fk_mapping(
+    conn: pymysql.Connection,
+    inspector: SchemaInspector,
+    schema: str,
+) -> Optional[Tuple[str, str]]:
+    """
+    Descubre dinámicamente las columnas de `adn_movcli` que enlazan con
+    `adn_doccli.(DCL_TDT_CODIGO, DCL_NUMERO)`.
+    Retorna `(col_tipodoc, col_numero)` o `None` si la tabla/columnas no existen.
+    """
+    m_cols = inspector.get_columns(conn, schema, "adn_movcli")
+    if not m_cols:
+        return None
+
+    col_tipodoc: Optional[str] = None
+    col_numero: Optional[str] = None
+
+    # 1. Buscar por Foreign Key real en information_schema
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COLUMN_NAME, REFERENCED_COLUMN_NAME
+                FROM information_schema.KEY_COLUMN_USAGE
+                WHERE TABLE_SCHEMA = %s
+                  AND TABLE_NAME = 'adn_movcli'
+                  AND REFERENCED_TABLE_NAME = 'adn_doccli'
+                """,
+                (schema,),
+            )
+            for r in cur.fetchall():
+                ref = str(r.get("REFERENCED_COLUMN_NAME") or "").lower()
+                col = str(r.get("COLUMN_NAME") or "")
+                if ref == "dcl_tdt_codigo":
+                    col_tipodoc = col
+                elif ref == "dcl_numero":
+                    col_numero = col
+    except pymysql.MySQLError:
+        pass
+
+    if col_tipodoc and col_numero:
+        return col_tipodoc, col_numero
+
+    # 2. Fallback por convención de nombres ADN
+    by_low = {c.name.lower(): c.name for c in m_cols}
+    for cand in ("mcl_dcl_tdt_codigo", "mcl_tdt_codigo", "dcl_tdt_codigo"):
+        if cand in by_low:
+            col_tipodoc = by_low[cand]
+            break
+    for cand in ("mcl_dcl_numero", "mcl_numero", "dcl_numero"):
+        if cand in by_low:
+            col_numero = by_low[cand]
+            break
+
+    if col_tipodoc and col_numero:
+        return col_tipodoc, col_numero
+    return None
+
+
+def _sync_movcli_for_doc(
+    conn: pymysql.Connection,
+    inspector: SchemaInspector,
+    branch_schema: str,
+    master_schema: str,
+    fk_cols: Tuple[str, str],
+    orig_tipodoc: str,
+    orig_num: str,
+    dest_tipodoc: str,
+    dest_num: str,
+) -> int:
+    """
+    Replica todos los registros de `adn_movcli` asociados a `(orig_tipodoc, orig_num)`
+    remapeando las columnas de tipo de documento y número hacia `(dest_tipodoc, dest_num)`.
+    """
+    col_td, col_num = fk_cols
+    src_cols = inspector.get_columns(conn, branch_schema, "adn_movcli")
+    dst_cols = inspector.get_columns(conn, master_schema, "adn_movcli")
+    dst_names = {c.name.lower() for c in dst_cols}
+    common_cols = [
+        c.name for c in src_cols if c.name.lower() in dst_names and not c.is_auto_increment
+    ]
+    if not common_cols:
+        return 0
+
+    b_fq = f"{quote_ident(branch_schema)}.`adn_movcli`"
+    m_fq = f"{quote_ident(master_schema)}.`adn_movcli`"
+    col_sql = ", ".join(quote_ident(c) for c in common_cols)
+    placeholders = ", ".join(["%s"] * len(common_cols))
+
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {col_sql} FROM {b_fq} WHERE {quote_ident(col_td)} = %s AND {quote_ident(col_num)} = %s",
+            (orig_tipodoc, orig_num),
+        )
+        mov_rows = cur.fetchall()
+
+    if not mov_rows:
+        return 0
+
+    col_td_low = col_td.lower()
+    col_num_low = col_num.lower()
+    batch_vals: List[List[Any]] = []
+    for mrow in mov_rows:
+        r_ci = {k.lower(): v for k, v in mrow.items()}
+        vals: List[Any] = []
+        for c in common_cols:
+            cl = c.lower()
+            if cl == col_td_low:
+                vals.append(dest_tipodoc)
+            elif cl == col_num_low:
+                vals.append(dest_num)
+            else:
+                vals.append(r_ci.get(cl))
+        batch_vals.append(vals)
+
+    with conn.cursor() as cur:
+        inserted = cur.executemany(
+            f"INSERT IGNORE INTO {m_fq} ({col_sql}) VALUES ({placeholders})",
+            batch_vals,
+        )
+    return int(inserted or 0)
+
+
 def sync_doccli_rules(
     settings: Settings,
     rule_ids: Optional[Sequence[int]] = None,
@@ -333,7 +456,8 @@ def sync_doccli_rules(
     progress_callback: Optional[DocProgressCallback] = None,
 ) -> Dict[str, Any]:
     """
-    Sincroniza `adn_doccli` desde las sucursales hacia el maestro según las reglas activas.
+    Sincroniza `adn_doccli` (y sus movimientos asociados `adn_movcli` si existen)
+    desde las sucursales hacia el maestro según las reglas activas.
     Evita duplicados usando `adn_sync_doccli_map`.
     """
     conn = connect_mariadb(settings, schema=settings.db_source_schema, autocommit=False)
@@ -343,6 +467,7 @@ def sync_doccli_rules(
         "rules": 0,
         "pending": 0,
         "synced": 0,
+        "movcli_synced": 0,
         "errors": 0,
         "details": [],
     }
@@ -424,6 +549,8 @@ def sync_doccli_rules(
             )
 
             synced_rule = 0
+            movcli_rule = 0
+            movcli_fk = discover_movcli_fk_mapping(conn, inspector, rule.schema_origen)
             for d_idx, doc in enumerate(pending_docs, start=1):
                 doc_ci = {k.lower(): v for k, v in doc.items()}
                 orig_num = str(doc_ci.get("dcl_numero") or "")
@@ -469,6 +596,20 @@ def sync_doccli_rules(
                             """,
                             (rule.suc_codigo, rule.tipodoc_origen, orig_num, rule.tipodoc_destino, dest_num),
                         )
+                    if movcli_fk is not None:
+                        m_cnt = _sync_movcli_for_doc(
+                            conn=conn,
+                            inspector=inspector,
+                            branch_schema=rule.schema_origen,
+                            master_schema=master,
+                            fk_cols=movcli_fk,
+                            orig_tipodoc=rule.tipodoc_origen,
+                            orig_num=orig_num,
+                            dest_tipodoc=rule.tipodoc_destino,
+                            dest_num=dest_num,
+                        )
+                        movcli_rule += m_cnt
+                        summary["movcli_synced"] += m_cnt
                     conn.commit()
                     synced_rule += 1
                     summary["synced"] += 1
@@ -484,7 +625,7 @@ def sync_doccli_rules(
                     progress_callback(
                         pct,
                         f"{rule.suc_codigo} {rule.tipodoc_origen}→{rule.tipodoc_destino}: "
-                        f"{d_idx}/{len(pending_docs)} (último={dest_num})",
+                        f"{d_idx}/{len(pending_docs)} docs · {movcli_rule} movcli (último={dest_num})",
                     )
 
             with conn.cursor() as cur:
@@ -494,13 +635,15 @@ def sync_doccli_rules(
                 )
             conn.commit()
             summary["details"].append(
-                f"{rule.suc_codigo} {rule.tipodoc_origen}→{rule.tipodoc_destino}: {synced_rule}/{len(pending_docs)} sincronizados"
+                f"{rule.suc_codigo} {rule.tipodoc_origen}→{rule.tipodoc_destino}: "
+                f"{synced_rule}/{len(pending_docs)} doccli, {movcli_rule} movcli"
             )
 
         if progress_callback:
             progress_callback(
                 1.0,
-                f"Finalizado: {summary['synced']} sincronizados | {summary['pending']} pendientes | {summary['errors']} errores",
+                f"Finalizado: {summary['synced']} doccli · {summary['movcli_synced']} movcli | "
+                f"{summary['pending']} pendientes | {summary['errors']} errores",
             )
         return summary
     finally:
