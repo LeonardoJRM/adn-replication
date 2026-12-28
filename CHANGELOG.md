@@ -1,0 +1,30 @@
+# Changelog
+
+Todos los cambios relevantes de **ADN Replication Control Center** se documentan en este archivo.
+
+El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
+
+## [1.0.1] - 2026-12-28
+
+### Agregado
+- **Selector modal con checkboxes en `Documentos / CXC`:** botón **`☑`** junto a *Tipo doc. origen* y *Tipo destino* para elegir tipos de documento desde `adn_tipodoc` mostrando `CÓDIGO — DESCRIPCIÓN`.
+- **Buscador en vivo** por código o descripción dentro del popup, con botones rápidos **`Todos`** / **`Ninguno`** y pre-marcado automático de códigos ya escritos.
+
+### Cambiado
+- Actualizada la versión del ejecutable (`worker/__init__.py`) y del instalador Inno Setup (`installer/ADNReplicationSetup.iss`) a **`1.0.1`**.
+
+## [1.0.0] - 2026-12-28
+
+### Agregado
+- **Motor autónomo sin triggers:** detección híbrida mediante `CHECKSUM TABLE` + snapshots locales de hashes en SQLite (`WAL`) con *baseline* silencioso en el primer arranque.
+- **Estado híbrido:** tablas de control embebidas (`bootstrap_db.py`, 9 tablas) con botón **`Crear / Verificar Tablas`** y flag `--init-db`.
+- **Configuración dinámica por sucursal (`adn_sucursal_tablas_sync`):** cada sucursal elige sus propias tablas a replicar y qué herencia Foreign Key transmitir.
+- **Resolvedor dinámico de Foreign Keys (`worker/fk_resolver.py`):** auto-sincroniza catálogos padre en orden ancestral y cura errores `1452` en tiempo real sin desactivar FKs.
+- **Enrutamiento selectivo de clientes y vendedores (`worker/routing.py`):** soporte de `adn_sincro_external`, `CLT_EMP_ASOCIADAS`, `VEN_ID_ENTERPRISE_EXTERNAL` y switch **`Sincronización Sucursales External`** (correlación con `adn_vendedores` y `adn_clirutas`).
+- **Política `DELETE` configurable por tabla:** `QUARANTINE` (por defecto), `ALLOW_DELETE` e `IGNORE`.
+- **Sección `Documentos / CXC` (`worker/doccli_sync.py`):** sincronización `adn_doccli` sucursal → maestro, soporte de múltiples tipos separados por coma, modo `COPIA_ORIGEN` / `CORRELATIVO_MASTER`, mapa idempotente y fórmulas SQL dinámicas con `@Sucursal`, `VEN_NOMBRE` y `CLT_NOMBRE`.
+- **Replicación forzada `Sitio A → Sitio B`** con barras de progreso en porcentaje.
+- **Monitor BD (`worker/db_monitor.py`):** usuarios conectados, sesiones activas, consultas lentas, `PROCESSLIST` completo y detención controlada de procesos.
+- **Auditoría SQL completa en logs:** sentencias `SQL>` completas sin truncado, saltos de línea legibles, filtro (`Todos` / `Solo SQL` / `Errores / Warn`) y lectura de `adn_service.log`.
+- **Interfaz gráfica moderna Dark Mode (`gui/app.py`):** diseño adaptable con reflow automático, sidebar colapsable (`≡`), tarjetas KPI clicables con drill-down e icono oficial (`assets/adn_sync.ico`).
+- **Empaquetado y distribución:** Servicio nativo de Windows, build PyInstaller (`scripts/build_exe.ps1`), instalador Inno Setup 6 (`scripts/build_installer.ps1`), verificador de actualizaciones contra GitHub Releases (`worker/updater.py`) y workflow de Release automático (`.github/workflows/release.yml`).
