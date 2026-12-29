@@ -165,6 +165,46 @@ def normalize_dev_transform_str(raw_value: Optional[str]) -> str:
     return ",".join(parts)
 
 
+def combine_dev_orig_dest(dev_orig_raw: Optional[str], dev_dest_raw: Optional[str]) -> str:
+    """
+    Combina los campos separados DEV Origen y DEV Destino al formato interno
+    almacenado en `TIPODOC_DEVOLUCION_PERMITIDOS`:
+      - orig='DEVN', dest='DEVND'                -> 'DEVN:DEVND'
+      - orig='DEVN,DEV', dest='DEVND,DEVD'       -> 'DEVN:DEVND,DEV:DEVD'
+      - orig='DEVN,DEV', dest='DEVND'            -> 'DEVN:DEVND,DEV:DEVND'
+      - orig='DEVN', dest=''                     -> 'DEVN'
+      - orig='', dest=''                         -> ''
+    """
+    orig_list = [t.strip().upper() for t in (dev_orig_raw or "").split(",") if t.strip()]
+    dest_list = [t.strip().upper() for t in (dev_dest_raw or "").split(",") if t.strip()]
+    if not orig_list:
+        if dest_list:
+            raise ValueError("Debes indicar al menos un DEV Origen si defines DEV Destino.")
+        return ""
+    if not dest_list:
+        return ",".join(orig_list)
+    if len(dest_list) == 1:
+        return ",".join(f"{o}:{dest_list[0]}" for o in orig_list)
+    if len(dest_list) == len(orig_list):
+        return ",".join(f"{o}:{d}" for o, d in zip(orig_list, dest_list))
+    raise ValueError(
+        f"Cantidad incompatible en devoluciones: {len(orig_list)} DEV origen vs {len(dest_list)} DEV destino. "
+        "Usa 1 destino para todos, déjalo vacío, o indica la misma cantidad separados por coma."
+    )
+
+
+def split_dev_orig_dest(raw_value: Optional[str]) -> Tuple[str, str]:
+    """Separa `TIPODOC_DEVOLUCION_PERMITIDOS` en `(dev_origen, dev_destino)`."""
+    dm = parse_dev_transform_map(raw_value)
+    if not dm:
+        return "", ""
+    orig = ",".join(dm.keys())
+    dests = [v for v in dm.values() if v]
+    if not dests:
+        return orig, ""
+    return orig, ",".join(v for v in dm.values())
+
+
 def save_doccli_rule(
     conn: pymysql.Connection,
     suc_codigo: str,

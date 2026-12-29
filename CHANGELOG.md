@@ -4,6 +4,15 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.10] - 2026-12-29
+
+### Mejorado
+- **Campos y columnas separadas para `DEV Origen` y `DEV Destino` en `Documentos / CXC`:**
+  - En la tabla de reglas, la columna única `Dev. Permitidas` se reemplazó por **`DEV Origen`** y **`DEV Destino`**.
+  - En el formulario de edición, ahora se configuran por separado con el mismo patrón que el documento principal: selector desplegable + botón modal **`☑`** desde `adn_tipodoc` (sucursal para `DEV Origen`, Master para `DEV Destino`).
+  - La **Fórmula SQL** ahora ocupa todo el ancho en su propia fila para mejor lectura.
+  - Se mantiene compatibilidad total con el almacenamiento interno en `TIPODOC_DEVOLUCION_PERMITIDOS` (`DEVN:DEVND`) y la auto-creación de la regla compañera.
+
 ## [1.0.9] - 2026-12-29
 
 ### Agregado
