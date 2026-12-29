@@ -191,6 +191,8 @@ DDL_STATEMENTS: List[str] = [
       ('PROPAGAR_UPDATE', '1', '1=propagar eventos U, 0=solo I y cuarentena D'),
       ('AUTO_HEAL_ENABLED', '1', '1=auditoría profunda auto-sana drift I/U desde ADN'),
       ('SINCRO_EXTERNAL_ENABLED', '0', '1=validar correlación CLT_VEN_CODIGO/adn_vendedores/adn_clirutas'),
+      ('DOCCLI_AUTO_SYNC', '0', '1=sincronización periódica automática de Documentos/CXC'),
+      ('DOCCLI_INTERVAL_SEC', '60', 'Intervalo en segundos para sync automático de Documentos/CXC'),
       ('DELETE_POLICY', 'QUARANTINE', 'Siempre QUARANTINE (sin borrado físico ciego)'),
       ('HEARTBEAT_WORKER', '', 'Último heartbeat del worker activo')
     """,

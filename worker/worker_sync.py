@@ -26,6 +26,7 @@ from worker.autonomous_engine import AutonomousDetector
 from worker.branch_tables import get_active_tables_for_branch, resolve_dynamic_table_spec
 from worker.config import Settings
 from worker.db import branch_bypass_session, connect_mariadb, quote_ident
+from worker.doccli_sync import sync_doccli_rules
 from worker.fk_resolver import ensure_row_fk_parents
 from worker.routing import (
     is_client_allowed_for_branch,
@@ -76,6 +77,7 @@ class ReplicationWorker:
         )
         self.stats = WorkerStats()
         self._conn: Optional[pymysql.Connection] = None
+        self._last_doccli_sync_ts: float = 0.0
 
     def _get_conn(self) -> pymysql.Connection:
         if self._conn is None or not self._conn.open:
@@ -761,6 +763,25 @@ class ReplicationWorker:
             total_skipped += s
             total_errors += e
             all_touched.extend(touched)
+
+        # Sincronización periódica opcional de Documentos / CXC (sucursales -> master)
+        if cfg.get("DOCCLI_AUTO_SYNC", "0") == "1":
+            try:
+                doc_int = max(10, int(float(cfg.get("DOCCLI_INTERVAL_SEC") or 60)))
+            except ValueError:
+                doc_int = 60
+            now_ts = time.time()
+            if (now_ts - self._last_doccli_sync_ts) >= doc_int:
+                self._last_doccli_sync_ts = now_ts
+                try:
+                    doc_res = sync_doccli_rules(self.settings, dry_run=self.settings.dry_run)
+                    if doc_res["synced"] > 0 or doc_res["movcli_synced"] > 0 or doc_res["errors"] > 0:
+                        self.logger.info(
+                            f"[DOCCLI AUTO] doccli={doc_res['synced']} | movcli={doc_res['movcli_synced']} | "
+                            f"pend={doc_res['pending']} | err={doc_res['errors']} (cada {doc_int}s)"
+                        )
+                except Exception as exc:
+                    self.logger.error(f"[DOCCLI AUTO] Error ejecutando sincronización periódica: {exc}")
 
         if not self.settings.dry_run and all_touched:
             self._refresh_outbox_global_status(conn, all_touched)

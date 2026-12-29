@@ -4,6 +4,12 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.6] - 2026-12-29
+
+### Agregado
+- **Sincronización automática periódica de `Documentos / CXC`:** switch **`Sync automático CXC`** y selector de intervalo (**`30s`**, **`1m`**, **`5m`**, **`15m`** o personalizado) en la pestaña **`Documentos / CXC`**.
+- Ejecución en segundo plano integrada en el worker y Servicio de Windows vía `adn_sync_config` (`DOCCLI_AUTO_SYNC`, `DOCCLI_INTERVAL_SEC`) sin reiniciar el servicio.
+
 ## [1.0.5] - 2026-12-28
 
 ### Agregado

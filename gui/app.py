@@ -1552,7 +1552,36 @@ class ADNReplicationApp(ctk.CTk):
             rbar, text="Sincronizar hacia Master", fg_color=WARNING, text_color="#111827",
             hover_color="#D97706", corner_radius=8, command=lambda: self._run_doccli_sync_async(dry_run=False)
         )
-        self._doc_btn_run.pack(side="left")
+        self._doc_btn_run.pack(side="left", padx=(0, 16))
+
+        auto_pill = ctk.CTkFrame(run_card, fg_color=INPUT_BG, corner_radius=10)
+        auto_pill.pack(fill="x", padx=14, pady=(0, 8))
+        abar = ctk.CTkFrame(auto_pill, fg_color="transparent")
+        abar.pack(fill="x", padx=12, pady=8)
+        self._sw_doccli_auto = ctk.CTkSwitch(
+            abar, text="Sync automático CXC", progress_color=SUCCESS,
+            command=self._toggle_doccli_auto,
+        )
+        self._sw_doccli_auto.pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(abar, text="Cada:", text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
+        self._doc_interval_entry = ctk.CTkEntry(
+            abar, width=68, placeholder_text="1m", fg_color=BG_CARD, border_color=BORDER_SUBTLE, height=28
+        )
+        self._doc_interval_entry.insert(0, "1m")
+        self._doc_interval_entry.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            abar, text="Aplicar", width=66, height=28, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            corner_radius=7, command=self._apply_doccli_interval
+        ).pack(side="left", padx=(0, 6))
+        for plbl, psec in (("30s", 30), ("1m", 60), ("5m", 300), ("15m", 900)):
+            ctk.CTkButton(
+                abar, text=plbl, width=42, height=26, fg_color=BG_CARD, hover_color="#293548",
+                corner_radius=7, command=lambda s=psec: self._save_doccli_interval(s)
+            ).pack(side="left", padx=(0, 4))
+        self._doc_auto_lbl = ctk.CTkLabel(
+            abar, text="Inactivo", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED
+        )
+        self._doc_auto_lbl.pack(side="right")
 
         ppill = ctk.CTkFrame(run_card, fg_color=INPUT_BG, corner_radius=10)
         ppill.pack(fill="x", padx=14, pady=(0, 12))
@@ -1590,7 +1619,29 @@ class ADNReplicationApp(ctk.CTk):
                 if self._doc_suc.get() not in codes:
                     self._doc_suc.set(codes[0])
             rules = list_doccli_rules(conn, only_active=False)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT CLAVE, VALOR FROM adn_sync_config "
+                    "WHERE CLAVE IN ('DOCCLI_AUTO_SYNC', 'DOCCLI_INTERVAL_SEC')"
+                )
+                dcfg = {str(r["CLAVE"]): str(r["VALOR"]) for r in cur.fetchall()}
             conn.close()
+
+            auto_on = dcfg.get("DOCCLI_AUTO_SYNC", "0") == "1"
+            try:
+                int_sec = max(10, int(float(dcfg.get("DOCCLI_INTERVAL_SEC") or 60)))
+            except ValueError:
+                int_sec = 60
+            if hasattr(self, "_sw_doccli_auto"):
+                if auto_on:
+                    self._sw_doccli_auto.select()
+                else:
+                    self._sw_doccli_auto.deselect()
+                self._set_entry(self._doc_interval_entry, format_duration_short(int_sec).split(" ")[0])
+                self._doc_auto_lbl.configure(
+                    text=f"Activo · cada {format_duration_short(int_sec)}" if auto_on else "Inactivo (solo manual)",
+                    text_color=SUCCESS if auto_on else TEXT_MUTED,
+                )
             for r in rules:
                 iid = self._doc_tree.insert(
                     "", "end",
@@ -1605,6 +1656,36 @@ class ADNReplicationApp(ctk.CTk):
                 text=f"Tip: ejecuta 'Crear / Verificar Tablas' primero si faltan tablas de control. Detalle: {exc}",
                 text_color=WARNING,
             )
+
+    def _toggle_doccli_auto(self) -> None:
+        on = bool(self._sw_doccli_auto.get())
+        self._push_db_flag("DOCCLI_AUTO_SYNC", on)
+        self._refresh_doccli_view()
+
+    def _save_doccli_interval(self, seconds: int) -> None:
+        safe = max(10, int(seconds))
+        try:
+            conn = connect_mariadb(self.settings, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO adn_sync_config (CLAVE, VALOR, DESCRIPCION) "
+                    "VALUES ('DOCCLI_INTERVAL_SEC', %s, 'Intervalo en segundos para sync automático de Documentos/CXC') "
+                    "ON DUPLICATE KEY UPDATE VALOR = VALUES(VALOR)",
+                    (str(safe),),
+                )
+            conn.close()
+            self._set_progress(1.0, f"Intervalo automático CXC configurado a {format_duration_short(safe)}.", SUCCESS)
+            self._refresh_doccli_view()
+        except Exception as exc:
+            messagebox.showerror("Intervalo CXC", str(exc))
+
+    def _apply_doccli_interval(self) -> None:
+        try:
+            sec = parse_duration_seconds(self._doc_interval_entry.get().strip(), default=60)
+        except ValueError as exc:
+            messagebox.showwarning("Intervalo CXC", str(exc))
+            return
+        self._save_doccli_interval(sec)
 
     def _open_tipodoc_picker_dialog(self, target: str) -> None:
         """
