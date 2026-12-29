@@ -159,6 +159,7 @@ DDL_STATEMENTS: List[str] = [
       `SUC_CODIGO`         VARCHAR(32)  NOT NULL,
       `TIPODOC_ORIGEN`     VARCHAR(20)  NOT NULL,
       `TIPODOC_DESTINO`    VARCHAR(20)  NOT NULL,
+      `TIPODOC_DEVOLUCION_PERMITIDOS` VARCHAR(120) NULL DEFAULT NULL,
       `MODO_NUMERO`        ENUM('COPIA_ORIGEN','CORRELATIVO_MASTER') NOT NULL DEFAULT 'COPIA_ORIGEN',
       `CAMPO_COMENTARIO`   VARCHAR(64)  NULL DEFAULT 'DCL_DESCRIDOWN',
       `FORMULA_COMENTARIO` TEXT         NULL,
@@ -219,6 +220,23 @@ def ensure_control_tables(settings: Settings) -> Tuple[bool, str, Dict[str, bool
             cur.execute(f"USE {quote_ident(settings.db_source_schema)}")
             for stmt in DDL_STATEMENTS:
                 cur.execute(stmt)
+            # Migración segura: agregar TIPODOC_DEVOLUCION_PERMITIDOS si falta
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = %s
+                  AND TABLE_NAME = 'adn_sync_doccli_reglas'
+                  AND COLUMN_NAME = 'TIPODOC_DEVOLUCION_PERMITIDOS'
+                """,
+                (settings.db_source_schema,),
+            )
+            if int(cur.fetchone()["c"]) == 0:
+                cur.execute(
+                    "ALTER TABLE `adn_sync_doccli_reglas` "
+                    "ADD COLUMN `TIPODOC_DEVOLUCION_PERMITIDOS` VARCHAR(120) NULL DEFAULT NULL "
+                    "AFTER `TIPODOC_DESTINO`"
+                )
         conn.commit()
 
         with conn.cursor() as cur:

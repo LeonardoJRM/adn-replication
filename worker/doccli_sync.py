@@ -46,6 +46,7 @@ class DocCliRule:
     formula_comentario: str
     activa: bool
     ultimo_sync_at: str = ""
+    tipodoc_devolucion_permitidos: str = ""
 
 
 def increment_correlativo(last_numero: Optional[str]) -> str:
@@ -67,12 +68,37 @@ def increment_correlativo(last_numero: Optional[str]) -> str:
     return f"{prefix}{str(next_val).zfill(len(digits))}"
 
 
+def ensure_doccli_columns(conn: pymysql.Connection) -> None:
+    """Migración segura: agrega TIPODOC_DEVOLUCION_PERMITIDOS si falta en BD existente."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'adn_sync_doccli_reglas'
+                  AND COLUMN_NAME = 'TIPODOC_DEVOLUCION_PERMITIDOS'
+                """
+            )
+            if int(cur.fetchone()["c"]) == 0:
+                cur.execute(
+                    "ALTER TABLE `adn_sync_doccli_reglas` "
+                    "ADD COLUMN `TIPODOC_DEVOLUCION_PERMITIDOS` VARCHAR(120) NULL DEFAULT NULL "
+                    "AFTER `TIPODOC_DESTINO`"
+                )
+                conn.commit()
+    except pymysql.MySQLError:
+        conn.rollback()
+
+
 def list_doccli_rules(conn: pymysql.Connection, only_active: bool = False) -> List[DocCliRule]:
+    ensure_doccli_columns(conn)
     sql = """
         SELECT
           r.REGLA_ID, r.SUC_CODIGO, s.SCHEMA_DESTINO AS SCHEMA_ORIGEN,
-          r.TIPODOC_ORIGEN, r.TIPODOC_DESTINO, r.MODO_NUMERO,
-          r.CAMPO_COMENTARIO, r.FORMULA_COMENTARIO, r.ACTIVA, r.ULTIMO_SYNC_AT
+          r.TIPODOC_ORIGEN, r.TIPODOC_DESTINO, r.TIPODOC_DEVOLUCION_PERMITIDOS,
+          r.MODO_NUMERO, r.CAMPO_COMENTARIO, r.FORMULA_COMENTARIO, r.ACTIVA, r.ULTIMO_SYNC_AT
         FROM adn_sync_doccli_reglas r
         INNER JOIN adn_sucursales_sync s ON s.SUC_CODIGO = r.SUC_CODIGO
     """
@@ -96,6 +122,7 @@ def list_doccli_rules(conn: pymysql.Connection, only_active: bool = False) -> Li
             formula_comentario=str(r.get("FORMULA_COMENTARIO") or ""),
             activa=bool(r["ACTIVA"]),
             ultimo_sync_at=str(r.get("ULTIMO_SYNC_AT") or "-"),
+            tipodoc_devolucion_permitidos=str(r.get("TIPODOC_DEVOLUCION_PERMITIDOS") or ""),
         )
         for r in rows
     ]
@@ -110,17 +137,25 @@ def save_doccli_rule(
     campo_comentario: str,
     formula_comentario: str,
     activa: bool = True,
+    tipodoc_devolucion_permitidos: str = "",
 ) -> None:
     if modo_numero not in ("COPIA_ORIGEN", "CORRELATIVO_MASTER"):
         raise ValueError("modo_numero debe ser COPIA_ORIGEN o CORRELATIVO_MASTER.")
+    ensure_doccli_columns(conn)
+    dev_norm = ",".join(
+        t.strip().upper()
+        for t in (tipodoc_devolucion_permitidos or "").split(",")
+        if t.strip()
+    )
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO adn_sync_doccli_reglas
-              (SUC_CODIGO, TIPODOC_ORIGEN, TIPODOC_DESTINO, MODO_NUMERO,
-               CAMPO_COMENTARIO, FORMULA_COMENTARIO, ACTIVA)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+              (SUC_CODIGO, TIPODOC_ORIGEN, TIPODOC_DESTINO, TIPODOC_DEVOLUCION_PERMITIDOS,
+               MODO_NUMERO, CAMPO_COMENTARIO, FORMULA_COMENTARIO, ACTIVA)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
+              TIPODOC_DEVOLUCION_PERMITIDOS = VALUES(TIPODOC_DEVOLUCION_PERMITIDOS),
               MODO_NUMERO = VALUES(MODO_NUMERO),
               CAMPO_COMENTARIO = VALUES(CAMPO_COMENTARIO),
               FORMULA_COMENTARIO = VALUES(FORMULA_COMENTARIO),
@@ -130,6 +165,7 @@ def save_doccli_rule(
                 suc_codigo.strip().upper(),
                 tipodoc_origen.strip().upper(),
                 tipodoc_destino.strip().upper(),
+                dev_norm or None,
                 modo_numero,
                 campo_comentario.strip() or None,
                 formula_comentario.strip() or None,
@@ -148,6 +184,7 @@ def save_doccli_rules_batch(
     campo_comentario: str,
     formula_comentario: str,
     activa: bool = True,
+    tipodoc_devolucion_permitidos: str = "",
 ) -> List[Tuple[str, str]]:
     """
     Permite guardar una o varias reglas separadas por coma:
@@ -184,6 +221,7 @@ def save_doccli_rules_batch(
             campo_comentario=campo_comentario,
             formula_comentario=formula_comentario,
             activa=activa,
+            tipodoc_devolucion_permitidos=tipodoc_devolucion_permitidos,
         )
     return pairs
 
@@ -600,6 +638,9 @@ def sync_doccli_rules(
                 progress_callback(1.0, "No hay reglas activas de Documentos / CXC.")
             return summary
 
+        all_rules_by_key: Dict[Tuple[str, str], DocCliRule] = {
+            (r.suc_codigo.upper(), r.tipodoc_origen.upper()): r for r in rules
+        }
         for r_idx, rule in enumerate(rules, start=1):
             base_pct = (r_idx - 1) / len(rules)
             if progress_callback:
@@ -683,6 +724,29 @@ def sync_doccli_rules(
             for d_idx, doc in enumerate(pending_docs, start=1):
                 doc_ci = {k.lower(): v for k, v in doc.items()}
                 orig_num = str(doc_ci.get("dcl_numero") or "")
+
+                # Verificar si la regla del documento padre restringe tipos de devolución permitidos
+                raw_parent_tdt = str(doc_ci.get("dcl_tdt_origen") or "").strip().upper()
+                if raw_parent_tdt:
+                    parent_tdts = [t.strip() for t in raw_parent_tdt.split(",") if t.strip()]
+                    blocked_by_rule = False
+                    for p_tdt in parent_tdts:
+                        p_rule = all_rules_by_key.get((rule.suc_codigo.upper(), p_tdt))
+                        if p_rule and p_rule.tipodoc_devolucion_permitidos.strip():
+                            allowed_devs = {
+                                x.strip().upper()
+                                for x in p_rule.tipodoc_devolucion_permitidos.split(",")
+                                if x.strip()
+                            }
+                            if allowed_devs and rule.tipodoc_origen.upper() not in allowed_devs:
+                                summary["details"].append(
+                                    f"Omitida {rule.suc_codigo} {rule.tipodoc_origen}:{orig_num} "
+                                    f"(no permitida para {p_tdt}; permitidas: {','.join(sorted(allowed_devs))})"
+                                )
+                                blocked_by_rule = True
+                                break
+                    if blocked_by_rule:
+                        continue
 
                 # Remapear referencias de devolución/NC usando adn_sync_doccli_map
                 ref_overrides, missing_reason = remap_origin_references(

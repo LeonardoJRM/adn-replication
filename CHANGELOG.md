@@ -4,6 +4,13 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.8] - 2026-12-29
+
+### Agregado
+- **Delimitación de tipos de devolución permitidos por regla (`TIPODOC_DEVOLUCION_PERMITIDOS`):** en **`Documentos / CXC`**, cada regla (ej. `ADN001 · NEN → NEND`) ahora permite definir qué tipos de devolución acepta (ej. `DEV,DEVN` usando el mismo selector modal **`☑`**, o vacío/`*` para permitir cualquiera).
+- Migración automática segura de la columna `TIPODOC_DEVOLUCION_PERMITIDOS` en instalaciones existentes (`ensure_doccli_columns` y `bootstrap_db.py`).
+- Si una devolución referencia un documento cuya regla restringe otros tipos, se omite y se deja registrado en el resumen.
+
 ## [1.0.7] - 2026-12-29
 
 ### Agregado

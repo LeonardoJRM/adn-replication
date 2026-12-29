@@ -1420,12 +1420,13 @@ class ADNReplicationApp(ctk.CTk):
         list_card.pack(fill="x", pady=(0, 10))
         ctk.CTkFrame(list_card, height=3, fg_color=ACCENT, corner_radius=2).pack(fill="x", padx=14, pady=(0, 8))
 
-        cols = ("id", "suc", "orig", "dest", "modo", "campo", "activa", "ultimo")
+        cols = ("id", "suc", "orig", "dest", "devs", "modo", "campo", "activa", "ultimo")
         self._doc_tree = ttk.Treeview(list_card, columns=cols, show="headings", style="Tech.Treeview", height=6)
         for c, (t, w) in {
-            "id": ("ID", 45), "suc": ("Sucursal", 85), "orig": ("Tipo Origen", 95),
-            "dest": ("Tipo Destino", 95), "modo": ("Numeración", 145),
-            "campo": ("Campo Comentario", 125), "activa": ("Activa", 60), "ultimo": ("Último Sync", 140),
+            "id": ("ID", 42), "suc": ("Sucursal", 80), "orig": ("Tipo Origen", 85),
+            "dest": ("Tipo Destino", 85), "devs": ("Dev. Permitidas", 110),
+            "modo": ("Numeración", 135), "campo": ("Comentario", 115),
+            "activa": ("Activa", 55), "ultimo": ("Último Sync", 130),
         }.items():
             self._doc_tree.heading(c, text=t)
             self._doc_tree.column(c, width=w, anchor="w")
@@ -1511,8 +1512,25 @@ class ADNReplicationApp(ctk.CTk):
 
         # Campo comentario + Fórmula
         self._doc_campo = self._make_field(grid, 1, 0, "Campo comentario destino", "DCL_DESCRIDOWN", placeholder="DCL_DESCRIDOWN")
+        dv_wrap = ctk.CTkFrame(grid, fg_color="transparent")
+        dv_wrap.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+        ctk.CTkLabel(
+            dv_wrap, text="Tipos devolución permitidos (vacío = cualquiera)",
+            font=ctk.CTkFont(size=11, weight="bold"), text_color="#C084FC"
+        ).pack(anchor="w", pady=(0, 2))
+        dv_row = ctk.CTkFrame(dv_wrap, fg_color="transparent")
+        dv_row.pack(fill="x")
+        self._doc_dev_perm = ctk.CTkEntry(
+            dv_row, fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=34, placeholder_text="ej. DEV,DEVN"
+        )
+        self._doc_dev_perm.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            dv_row, text="☑", width=34, height=34, fg_color="#7C3AED", hover_color="#6D28D9",
+            command=lambda: self._open_tipodoc_picker_dialog("dev"),
+        ).pack(side="left", padx=(4, 0))
+
         f_wrap = ctk.CTkFrame(grid, fg_color="transparent")
-        f_wrap.grid(row=1, column=1, columnspan=3, sticky="ew", padx=6, pady=4)
+        f_wrap.grid(row=1, column=2, columnspan=2, sticky="ew", padx=6, pady=4)
         ctk.CTkLabel(
             f_wrap,
             text="Fórmula SQL (@Sucursal, DCL_TDT_CODIGO, DCL_NUMERO, DCL_VEN_CODIGO, VEN_NOMBRE, DCL_CLT_CODIGO, CLT_NOMBRE)",
@@ -1647,6 +1665,7 @@ class ADNReplicationApp(ctk.CTk):
                     "", "end",
                     values=(
                         r.regla_id, r.suc_codigo, r.tipodoc_origen, r.tipodoc_destino,
+                        r.tipodoc_devolucion_permitidos or "*",
                         r.modo_numero, r.campo_comentario or "-", "SI" if r.activa else "NO", r.ultimo_sync_at
                     ),
                 )
@@ -1689,26 +1708,29 @@ class ADNReplicationApp(ctk.CTk):
 
     def _open_tipodoc_picker_dialog(self, target: str) -> None:
         """
-        Abre un modal con checkboxes para elegir tipos de documento (origen o destino)
-        mostrando código + descripción desde `adn_tipodoc`.
+        Abre un modal con checkboxes para elegir tipos de documento (origen, destino
+        o devoluciones permitidas) mostrando código + descripción desde `adn_tipodoc`.
         """
-        is_orig = target == "orig"
+        is_orig = target in ("orig", "dev")
         suc = self._doc_suc.get().strip()
         schema = (
             self._doc_branch_schemas.get(suc, suc.lower())
             if is_orig
             else self.settings.db_source_schema
         )
-        combo = self._doc_tipo_orig if is_orig else self._doc_tipo_dest
-        title = (
-            f"Seleccionar Tipos de Documento — Origen ({suc} · {schema})"
-            if is_orig
-            else f"Seleccionar Tipos de Documento — Master ({schema})"
-        )
+        if target == "orig":
+            widget = self._doc_tipo_orig
+            title = f"Seleccionar Tipos de Documento — Origen ({suc} · {schema})"
+        elif target == "dev":
+            widget = self._doc_dev_perm
+            title = f"Tipos de Devolución Permitidos ({suc} · {schema})"
+        else:
+            widget = self._doc_tipo_dest
+            title = f"Seleccionar Tipos de Documento — Master ({schema})"
 
         current_codes = {
             t.strip().upper()
-            for t in (combo.get() or "").split(",")
+            for t in (widget.get() or "").split(",")
             if t.strip()
         }
 
@@ -1790,10 +1812,13 @@ class ADNReplicationApp(ctk.CTk):
 
         def _apply() -> None:
             selected = [code for code, _d in entries if vars_map.get(code) and vars_map[code].get()]
-            if not selected:
+            if not selected and target != "dev":
                 messagebox.showwarning("Selección vacía", "Marca al menos un tipo de documento.", parent=dlg)
                 return
-            combo.set(",".join(selected))
+            if isinstance(widget, ctk.CTkComboBox):
+                widget.set(",".join(selected))
+            else:
+                self._set_entry(widget, ",".join(selected))
             dlg.destroy()
 
         ctk.CTkLabel(scroll, text="Cargando tipos de documento...", text_color=TEXT_MUTED).pack(anchor="w", padx=12, pady=10)
@@ -1844,6 +1869,7 @@ class ADNReplicationApp(ctk.CTk):
         self._doc_tipo_dest.set(r.tipodoc_destino)
         self._doc_modo.set(r.modo_numero)
         self._set_entry(self._doc_campo, r.campo_comentario)
+        self._set_entry(self._doc_dev_perm, r.tipodoc_devolucion_permitidos)
         self._set_entry(self._doc_formula, r.formula_comentario)
 
     def _save_doccli_rule_from_form(self) -> None:
@@ -1858,6 +1884,7 @@ class ADNReplicationApp(ctk.CTk):
                 campo_comentario=self._doc_campo.get(),
                 formula_comentario=self._doc_formula.get(),
                 activa=True,
+                tipodoc_devolucion_permitidos=self._doc_dev_perm.get(),
             )
             conn.close()
             self._refresh_doccli_view()
