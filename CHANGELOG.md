@@ -4,6 +4,13 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.9] - 2026-12-29
+
+### Agregado
+- **Regla explícita de transformación de devoluciones (`DEVN:DEVND`):** el campo **`Devolución origen:destino`** ahora acepta mapeos explícitos (ej. `DEVN:DEVND,DEV:DEVD` o `DEVN->DEVND`), además de códigos simples (`DEVN`).
+- **Auto-creación de regla compañera:** al guardar `NEN → NEND` con `DEVN:DEVND`, se crea/actualiza automáticamente la regla visible **`DEVN → DEVND`** heredando modo de numeración y fórmula de comentario.
+- En tiempo de ejecución, `DCL_TDT_CODIGO`, `adn_movcli` y `adn_sync_doccli_map` usan el tipo destino explícito de la devolución (`DEVND`).
+
 ## [1.0.8] - 2026-12-29
 
 ### Agregado

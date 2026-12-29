@@ -128,6 +128,43 @@ def list_doccli_rules(conn: pymysql.Connection, only_active: bool = False) -> Li
     ]
 
 
+def parse_dev_transform_map(raw_value: Optional[str]) -> Dict[str, str]:
+    """
+    Parsea reglas de transformación de devoluciones:
+      - 'DEVN:DEVND, DEV:DEVD' -> {'DEVN': 'DEVND', 'DEV': 'DEVD'}
+      - 'DEVN->DEVND'          -> {'DEVN': 'DEVND'}
+      - 'DEVN'                 -> {'DEVN': ''}  (permitida, sin destino forzado aquí)
+    """
+    out: Dict[str, str] = {}
+    if not raw_value:
+        return out
+    for token in str(raw_value).split(","):
+        item = token.strip().upper()
+        if not item:
+            continue
+        if "->" in item:
+            src, dst = item.split("->", 1)
+            src, dst = src.strip(), dst.strip()
+            if src:
+                out[src] = dst
+        elif ":" in item:
+            src, dst = item.split(":", 1)
+            src, dst = src.strip(), dst.strip()
+            if src:
+                out[src] = dst
+        else:
+            out[item] = ""
+    return out
+
+
+def normalize_dev_transform_str(raw_value: Optional[str]) -> str:
+    m = parse_dev_transform_map(raw_value)
+    parts: List[str] = []
+    for src, dst in m.items():
+        parts.append(f"{src}:{dst}" if dst else src)
+    return ",".join(parts)
+
+
 def save_doccli_rule(
     conn: pymysql.Connection,
     suc_codigo: str,
@@ -142,11 +179,7 @@ def save_doccli_rule(
     if modo_numero not in ("COPIA_ORIGEN", "CORRELATIVO_MASTER"):
         raise ValueError("modo_numero debe ser COPIA_ORIGEN o CORRELATIVO_MASTER.")
     ensure_doccli_columns(conn)
-    dev_norm = ",".join(
-        t.strip().upper()
-        for t in (tipodoc_devolucion_permitidos or "").split(",")
-        if t.strip()
-    )
+    dev_norm = normalize_dev_transform_str(tipodoc_devolucion_permitidos)
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -223,6 +256,26 @@ def save_doccli_rules_batch(
             activa=activa,
             tipodoc_devolucion_permitidos=tipodoc_devolucion_permitidos,
         )
+
+    # Si se especificó transformación explícita de devolución (ej. DEVN:DEVND),
+    # crear/actualizar automáticamente la regla compañera para que sea visible y ejecutable.
+    dev_map = parse_dev_transform_map(tipodoc_devolucion_permitidos)
+    existing_pairs = set(pairs)
+    for dev_orig, dev_dest in dev_map.items():
+        if dev_orig and dev_dest and (dev_orig, dev_dest) not in existing_pairs:
+            save_doccli_rule(
+                conn,
+                suc_codigo=suc_codigo,
+                tipodoc_origen=dev_orig,
+                tipodoc_destino=dev_dest,
+                modo_numero=modo_numero,
+                campo_comentario=campo_comentario,
+                formula_comentario=formula_comentario,
+                activa=activa,
+                tipodoc_devolucion_permitidos="",
+            )
+            pairs.append((dev_orig, dev_dest))
+            existing_pairs.add((dev_orig, dev_dest))
     return pairs
 
 
@@ -725,7 +778,8 @@ def sync_doccli_rules(
                 doc_ci = {k.lower(): v for k, v in doc.items()}
                 orig_num = str(doc_ci.get("dcl_numero") or "")
 
-                # Verificar si la regla del documento padre restringe tipos de devolución permitidos
+                # Verificar si la regla del documento padre restringe/transforma tipos de devolución
+                effective_dest_tipodoc = rule.tipodoc_destino
                 raw_parent_tdt = str(doc_ci.get("dcl_tdt_origen") or "").strip().upper()
                 if raw_parent_tdt:
                     parent_tdts = [t.strip() for t in raw_parent_tdt.split(",") if t.strip()]
@@ -733,18 +787,17 @@ def sync_doccli_rules(
                     for p_tdt in parent_tdts:
                         p_rule = all_rules_by_key.get((rule.suc_codigo.upper(), p_tdt))
                         if p_rule and p_rule.tipodoc_devolucion_permitidos.strip():
-                            allowed_devs = {
-                                x.strip().upper()
-                                for x in p_rule.tipodoc_devolucion_permitidos.split(",")
-                                if x.strip()
-                            }
-                            if allowed_devs and rule.tipodoc_origen.upper() not in allowed_devs:
+                            dev_map = parse_dev_transform_map(p_rule.tipodoc_devolucion_permitidos)
+                            cur_dev = rule.tipodoc_origen.upper()
+                            if dev_map and cur_dev not in dev_map:
                                 summary["details"].append(
                                     f"Omitida {rule.suc_codigo} {rule.tipodoc_origen}:{orig_num} "
-                                    f"(no permitida para {p_tdt}; permitidas: {','.join(sorted(allowed_devs))})"
+                                    f"(no permitida para {p_tdt}; permitidas: {','.join(sorted(dev_map.keys()))})"
                                 )
                                 blocked_by_rule = True
                                 break
+                            if dev_map.get(cur_dev):
+                                effective_dest_tipodoc = dev_map[cur_dev]
                     if blocked_by_rule:
                         continue
 
@@ -783,7 +836,7 @@ def sync_doccli_rules(
                 for c in common_cols:
                     cl = c.lower()
                     if cl == "dcl_tdt_codigo":
-                        vals.append(rule.tipodoc_destino)
+                        vals.append(effective_dest_tipodoc)
                     elif cl == "dcl_numero":
                         vals.append(dest_num)
                     elif cl in ref_overrides:
@@ -802,7 +855,7 @@ def sync_doccli_rules(
                               (SUC_CODIGO, TIPODOC_ORIGEN, NUMERO_ORIGEN, TIPODOC_DESTINO, NUMERO_DESTINO)
                             VALUES (%s, %s, %s, %s, %s)
                             """,
-                            (rule.suc_codigo, rule.tipodoc_origen, orig_num, rule.tipodoc_destino, dest_num),
+                            (rule.suc_codigo, rule.tipodoc_origen, orig_num, effective_dest_tipodoc, dest_num),
                         )
                     if movcli_fk is not None:
                         m_cnt = _sync_movcli_for_doc(
@@ -813,7 +866,7 @@ def sync_doccli_rules(
                             fk_cols=movcli_fk,
                             orig_tipodoc=rule.tipodoc_origen,
                             orig_num=orig_num,
-                            dest_tipodoc=rule.tipodoc_destino,
+                            dest_tipodoc=effective_dest_tipodoc,
                             dest_num=dest_num,
                         )
                         movcli_rule += m_cnt

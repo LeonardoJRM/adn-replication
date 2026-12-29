@@ -1515,13 +1515,13 @@ class ADNReplicationApp(ctk.CTk):
         dv_wrap = ctk.CTkFrame(grid, fg_color="transparent")
         dv_wrap.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
         ctk.CTkLabel(
-            dv_wrap, text="Tipos devolución permitidos (vacío = cualquiera)",
+            dv_wrap, text="Devolución origen:destino (ej. DEVN:DEVND)",
             font=ctk.CTkFont(size=11, weight="bold"), text_color="#C084FC"
         ).pack(anchor="w", pady=(0, 2))
         dv_row = ctk.CTkFrame(dv_wrap, fg_color="transparent")
         dv_row.pack(fill="x")
         self._doc_dev_perm = ctk.CTkEntry(
-            dv_row, fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=34, placeholder_text="ej. DEV,DEVN"
+            dv_row, fg_color=INPUT_BG, border_color=BORDER_SUBTLE, height=34, placeholder_text="DEVN:DEVND,DEV:DEVD"
         )
         self._doc_dev_perm.pack(side="left", fill="x", expand=True)
         ctk.CTkButton(
