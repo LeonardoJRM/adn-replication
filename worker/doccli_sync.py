@@ -449,6 +449,120 @@ def _sync_movcli_for_doc(
     return int(inserted or 0)
 
 
+def _lookup_mapped_doc(
+    conn: pymysql.Connection,
+    suc_codigo: str,
+    orig_tipodoc: Optional[str],
+    orig_numero: str,
+) -> Optional[Tuple[str, str]]:
+    """
+    Busca en `adn_sync_doccli_map` el `(TIPODOC_DESTINO, NUMERO_DESTINO)` real en el Master.
+    Si no se conoce `orig_tipodoc` (ej. solo `DCL_FACAFE`), busca por `(SUC_CODIGO, NUMERO_ORIGEN)`.
+    """
+    with conn.cursor() as cur:
+        if orig_tipodoc:
+            cur.execute(
+                """
+                SELECT `TIPODOC_DESTINO`, `NUMERO_DESTINO`
+                FROM `adn_sync_doccli_map`
+                WHERE `SUC_CODIGO` = %s
+                  AND `TIPODOC_ORIGEN` = %s
+                  AND `NUMERO_ORIGEN` = %s
+                ORDER BY `SYNCED_AT` DESC
+                LIMIT 1
+                """,
+                (suc_codigo, orig_tipodoc.strip().upper(), orig_numero.strip()),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT `TIPODOC_DESTINO`, `NUMERO_DESTINO`
+                FROM `adn_sync_doccli_map`
+                WHERE `SUC_CODIGO` = %s
+                  AND `NUMERO_ORIGEN` = %s
+                ORDER BY `SYNCED_AT` DESC
+                LIMIT 1
+                """,
+                (suc_codigo, orig_numero.strip()),
+            )
+        row = cur.fetchone()
+    if not row:
+        return None
+    return str(row["TIPODOC_DESTINO"]), str(row["NUMERO_DESTINO"])
+
+
+def remap_origin_references(
+    doc_ci: Dict[str, Any],
+    lookup_fn: Callable[[Optional[str], str], Optional[Tuple[str, str]]],
+) -> Tuple[Dict[str, str], Optional[str]]:
+    """
+    Remapea referencias de documentos afectados (devoluciones / notas de crédito)
+    usando el mapa `adn_sync_doccli_map`:
+      - `DCL_TDT_ORIGEN` : tipo origen (ej. 'NEN' -> 'NEND')
+      - `DCL_ORIGENNUM`  : 'TIPO:NUMERO' (ej. 'NEN:0000000042' -> 'NEND:0000000001')
+      - `DCL_FACAFE`     : número afectado en docs financieros (ej. '0000000042' -> '0000000001')
+
+    Retorna `(overrides_dict, missing_parent_reason)`.
+    Si un documento origen aún no existe en `adn_sync_doccli_map`, retorna `missing_parent_reason`
+    para evitar insertar devoluciones huérfanas.
+    """
+    raw_tdt = str(doc_ci.get("dcl_tdt_origen") or "").strip()
+    raw_onum = str(doc_ci.get("dcl_origennum") or "").strip()
+    raw_fac = str(doc_ci.get("dcl_facafe") or "").strip()
+
+    if not raw_tdt and not raw_onum and not raw_fac:
+        return {}, None
+
+    overrides: Dict[str, str] = {}
+    tdt_tokens = [t.strip().upper() for t in raw_tdt.split(",") if t.strip()]
+    primary_tdt = tdt_tokens[0] if tdt_tokens else None
+    mapped_tdts: List[str] = []
+    mapped_num_by_orig: Dict[str, str] = {}
+
+    # 1. DCL_ORIGENNUM con formato TIPO:NUMERO (soporta múltiples separados por coma)
+    if raw_onum:
+        new_onums: List[str] = []
+        for token in [x.strip() for x in raw_onum.split(",") if x.strip()]:
+            if ":" in token:
+                t_part, n_part = token.split(":", 1)
+                t_orig = t_part.strip().upper()
+                n_orig = n_part.strip()
+            else:
+                t_orig = primary_tdt
+                n_orig = token
+            hit = lookup_fn(t_orig, n_orig)
+            if hit is None:
+                return {}, f"Esperando doc. origen en Master: {t_orig or '?'}:{n_orig}"
+            dest_t, dest_n = hit
+            new_onums.append(f"{dest_t}:{dest_n}")
+            mapped_num_by_orig[n_orig] = dest_n
+            if dest_t not in mapped_tdts:
+                mapped_tdts.append(dest_t)
+        overrides["dcl_origennum"] = ",".join(new_onums)
+
+    # 2. DCL_FACAFE (número afectado en documentos financieros sin inventario)
+    if raw_fac:
+        new_facs: List[str] = []
+        for f_tok in [x.strip() for x in raw_fac.split(",") if x.strip()]:
+            if f_tok in mapped_num_by_orig:
+                new_facs.append(mapped_num_by_orig[f_tok])
+                continue
+            hit = lookup_fn(primary_tdt, f_tok)
+            if hit is None:
+                return {}, f"Esperando doc. afectado (DCL_FACAFE) en Master: {primary_tdt or '?'}:{f_tok}"
+            dest_t, dest_n = hit
+            new_facs.append(dest_n)
+            if dest_t not in mapped_tdts:
+                mapped_tdts.append(dest_t)
+        overrides["dcl_facafe"] = ",".join(new_facs)
+
+    # 3. DCL_TDT_ORIGEN (si se lograron mapear tipos destino)
+    if raw_tdt and mapped_tdts:
+        overrides["dcl_tdt_origen"] = ",".join(mapped_tdts)
+
+    return overrides, None
+
+
 def sync_doccli_rules(
     settings: Settings,
     rule_ids: Optional[Sequence[int]] = None,
@@ -459,6 +573,8 @@ def sync_doccli_rules(
     Sincroniza `adn_doccli` (y sus movimientos asociados `adn_movcli` si existen)
     desde las sucursales hacia el maestro según las reglas activas.
     Evita duplicados usando `adn_sync_doccli_map`.
+    Remapea automáticamente referencias de devoluciones/NC (`DCL_TDT_ORIGEN`,
+    `DCL_ORIGENNUM`, `DCL_FACAFE`) al correlativo real del Master.
     """
     conn = connect_mariadb(settings, schema=settings.db_source_schema, autocommit=False)
     inspector = SchemaInspector()
@@ -468,6 +584,7 @@ def sync_doccli_rules(
         "pending": 0,
         "synced": 0,
         "movcli_synced": 0,
+        "waiting_parent": 0,
         "errors": 0,
         "details": [],
     }
@@ -550,10 +667,35 @@ def sync_doccli_rules(
 
             synced_rule = 0
             movcli_rule = 0
+            waiting_rule = 0
             movcli_fk = discover_movcli_fk_mapping(conn, inspector, rule.schema_origen)
+            # Procesar primero documentos raíz (sin referencia origen) y luego devoluciones/NC
+            pending_docs.sort(
+                key=lambda row: (
+                    1 if (
+                        str(row.get("DCL_TDT_ORIGEN") or "").strip()
+                        or str(row.get("DCL_ORIGENNUM") or "").strip()
+                        or str(row.get("DCL_FACAFE") or "").strip()
+                    ) else 0,
+                    str(row.get("DCL_NUMERO") or ""),
+                )
+            )
             for d_idx, doc in enumerate(pending_docs, start=1):
                 doc_ci = {k.lower(): v for k, v in doc.items()}
                 orig_num = str(doc_ci.get("dcl_numero") or "")
+
+                # Remapear referencias de devolución/NC usando adn_sync_doccli_map
+                ref_overrides, missing_reason = remap_origin_references(
+                    doc_ci,
+                    lambda t_o, n_o, sc=rule.suc_codigo: _lookup_mapped_doc(conn, sc, t_o, n_o),
+                )
+                if missing_reason is not None:
+                    waiting_rule += 1
+                    summary["waiting_parent"] += 1
+                    summary["details"].append(
+                        f"En espera {rule.suc_codigo} {rule.tipodoc_origen}:{orig_num} ({missing_reason})"
+                    )
+                    continue
 
                 if rule.modo_numero == "CORRELATIVO_MASTER":
                     dest_num = increment_correlativo(last_master_num)
@@ -580,6 +722,8 @@ def sync_doccli_rules(
                         vals.append(rule.tipodoc_destino)
                     elif cl == "dcl_numero":
                         vals.append(dest_num)
+                    elif cl in ref_overrides:
+                        vals.append(ref_overrides[cl])
                     elif rule.campo_comentario and cl == rule.campo_comentario.lower() and comment_val is not None:
                         vals.append(comment_val)
                     else:
@@ -640,9 +784,10 @@ def sync_doccli_rules(
             )
 
         if progress_callback:
+            wait_txt = f" · {summary['waiting_parent']} esperando origen" if summary["waiting_parent"] else ""
             progress_callback(
                 1.0,
-                f"Finalizado: {summary['synced']} doccli · {summary['movcli_synced']} movcli | "
+                f"Finalizado: {summary['synced']} doccli · {summary['movcli_synced']} movcli{wait_txt} | "
                 f"{summary['pending']} pendientes | {summary['errors']} errores",
             )
         return summary

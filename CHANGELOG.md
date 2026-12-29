@@ -4,6 +4,15 @@ Todos los cambios relevantes de **ADN Replication Control Center** se documentan
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
+## [1.0.7] - 2026-12-29
+
+### Agregado
+- **Remapeo automático de devoluciones y documentos afectados en `Documentos / CXC`:** al trasladar una devolución o nota de crédito al Master, se consulta `adn_sync_doccli_map` para traducir al nuevo tipo y correlativo del Master:
+  - `DCL_TDT_ORIGEN` (ej. `NEN` → `NEND`).
+  - `DCL_ORIGENNUM` con formato `TIPO:NUMERO` (ej. `NEN:0000000042` → `NEND:0000000001`, soportando listas separadas por coma).
+  - `DCL_FACAFE` en documentos financieros sin inventario (ej. `0000000042` → `0000000001`).
+- **Protección contra devoluciones huérfanas:** primero se procesan los documentos raíz y, si una devolución referencia un documento que aún no existe en `adn_sync_doccli_map`, queda en espera para el siguiente ciclo.
+
 ## [1.0.6] - 2026-12-29
 
 ### Agregado
